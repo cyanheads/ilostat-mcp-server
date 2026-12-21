@@ -1,6 +1,6 @@
 # ilostat-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 16:41:05
+Generated on: 2026-12-21 17:04:43
 
 ```text
 ilostat-mcp-server/
@@ -28,6 +28,7 @@ ilostat-mcp-server/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
+│   ├── 0.5.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
