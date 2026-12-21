@@ -14,6 +14,8 @@
 /docs/
 /changelog/
 /coverage/
+/.vitest/
+/node_modules/.vitest-cache/
 /logs/
 /.cache/
 /.github/
@@ -34,6 +36,6 @@
 /biome.json
 /tsconfig*.json
 /vitest.config.ts
-/.tsbuildinfo
+/.tsbuildinfo*
 /.DS_Store
 /dist/**/.DS_Store
