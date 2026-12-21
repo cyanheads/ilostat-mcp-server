@@ -400,9 +400,9 @@ export class ObservationService {
    * Validates and runs one observation query, returning one page of its rows
    * inline and staging a large first page's result onto the canvas unless it
    * passes `ILOSTAT_MAX_ROWS`. The request is read from the start in one upstream
-   * request, one row past the page and at least 5,001 rows when it holds them, so
-   * a result the response cache can hold is read and cached whole on its first
-   * page; a page reaching past `ILOSTAT_MAX_ROWS` rows fails `result_too_large`.
+   * request. Read ahead for the cache up to 5,001 rows, stopping at the first
+   * row past the ceiling even if the preview has room. If the result exceeds
+   * the ceiling, a page crossing it fails with `result_too_large`.
    * Every dataset ID is validated; the first {@link DATASETS_PER_CALL} distinct
    * datasets are queried in one request and the rest are returned unfetched.
    * Raises the calling tool's declared reasons through `ctx.fail`.
@@ -555,7 +555,7 @@ export class ObservationService {
         schema: OBSERVATION_COLUMNS,
         offset,
         limit,
-        // One row past the cache's entry limit: a result it can hold is read, counted, and cached whole on its first page.
+        // Read through the cache boundary unless the row ceiling is lower.
         minRead: CACHEABLE_ROWS + 1,
         previewChars: this.options.previewChars,
         maxRows: this.options.maxRows,

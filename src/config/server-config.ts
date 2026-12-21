@@ -9,6 +9,12 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
 const ServerConfigSchema = z.object({
+  clampLimits: z
+    .stringbool()
+    .default(true)
+    .describe(
+      'Apply oversized page and SQL counts at their caps with a notice. Set false to advertise the caps and reject larger counts.',
+    ),
   catalogRefreshHours: z.coerce
     .number()
     .int()
@@ -61,15 +67,26 @@ export type ServerConfig = z.infer<typeof ServerConfigSchema>;
 
 let _config: ServerConfig | undefined;
 
+const dropGate = { dataframeDropEnabled: 'ILOSTAT_DATAFRAME_DROP_ENABLED' } as const;
+
+/** Fail closed during registration. setup() validates the full config before serving. */
+export function dataframeDropEnabled(): boolean {
+  const schema = z.object({
+    dataframeDropEnabled: ServerConfigSchema.shape.dataframeDropEnabled.catch(false),
+  });
+  return parseEnvConfig(schema, dropGate).dataframeDropEnabled;
+}
+
 /** Parsed server configuration; parsed once on first call. */
 export function getServerConfig(): ServerConfig {
   _config ??= parseEnvConfig(ServerConfigSchema, {
+    clampLimits: 'ILOSTAT_CLAMP_LIMITS',
     catalogRefreshHours: 'ILOSTAT_CATALOG_REFRESH_HOURS',
     maxRows: 'ILOSTAT_MAX_ROWS',
     previewChars: 'ILOSTAT_PREVIEW_CHARS',
     cacheTtlSeconds: 'ILOSTAT_CACHE_TTL_SECONDS',
     datasetTtlSeconds: 'ILOSTAT_DATASET_TTL_SECONDS',
-    dataframeDropEnabled: 'ILOSTAT_DATAFRAME_DROP_ENABLED',
+    ...dropGate,
   });
   return _config;
 }

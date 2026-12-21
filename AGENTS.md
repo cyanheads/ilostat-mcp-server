@@ -2,11 +2,11 @@
 
 **Server:** ilostat-mcp-server
 **Version:** 0.4.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
-**Dependency hold:** `@duckdb/node-api` stays on `^1.5.6-r.2`, not 2.x — DuckDB 2 gives every instance an `async_threads` pool (four per core) that the framework's canvas provider does not bound, so each live canvas holds about 49 threads on a 12-core host instead of about 3. The fuzz suite's canvases then pass macOS's 8,192-thread process cap and Bun aborts in `WTF::Thread::create`. Lift it once the framework sets `async_threads` on canvas instances ([cyanheads/mcp-ts-core#870](https://github.com/cyanheads/mcp-ts-core/issues/870)).
+**Dependency hold:** `fast-check` stays on 4.x while the framework declares `^4.9.0` as its peer range.
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
 
@@ -52,6 +52,7 @@ Abridged from `src/mcp-server/tools/definitions/search-indicators.tool.ts`:
 ```ts
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { applyLimit, pageLimit } from '@/mcp-server/tools/count-input.js';
 import { blankAsUnset } from '@/mcp-server/tools/tool-helpers.js';
 import { cursorOffset } from '@/services/catalog/paging.js';
 import { searchIndicators } from '@/services/catalog/search.js';
@@ -65,7 +66,7 @@ export const searchIndicatorsTool = tool('ilostat_search_indicators', {
   input: z.object({
     query: blankAsUnset(z.string().optional()).describe('Plain-language terms, e.g. "youth unemployment" …'),
     database: blankAsUnset(z.string().optional()).describe('Source database code, e.g. LFS or ILOEST; case-insensitive. …'),
-    limit: z.number().int().min(1).max(LIMIT_CEILING, { message: '…' }).default(10).describe(`Hits per page, at most ${PAGE_CAP}; a larger value, up to 1,000, is applied as ${PAGE_CAP} …`),
+    limit: pageLimit('Hits', PAGE_CAP, 10),
     cursor: blankAsUnset(z.string().optional()).describe("Opaque continuation token: the previous page's next_cursor, passed unchanged."),
     // … frequency, subject, breakdown, measure, aggregates_only
   }),
@@ -93,7 +94,7 @@ export const searchIndicatorsTool = tool('ilostat_search_indicators', {
         ...ctx.recoveryFor('unknown_filter_code'),
       });
     }
-    const limit = Math.min(input.limit, PAGE_CAP); // a larger limit is applied as the cap, and the notice says so
+    const limit = applyLimit(ctx, 'ilostat_search_indicators', 'limit', input.limit, PAGE_CAP);
     const result = searchIndicators(snapshot, { limit, offset /* , … */ });
     ctx.enrich({ truncated: false, shown: result.hits.length, cap: limit });
     // … ctx.enrich.truncated() with next-page guidance when result.nextCursor is set
@@ -146,6 +147,7 @@ import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
 const ServerConfigSchema = z.object({
   catalogRefreshHours: z.coerce.number().int().min(1).max(168).default(6).describe('Hours between catalog checks (1–168).'),
+  clampLimits: z.stringbool().default(true).describe('Apply oversized counts at the cap.'),
   maxRows: z.coerce.number().int().min(1_000).max(1_000_000).default(500_000).describe('Row ceiling per query.'),
   previewChars: z.coerce.number().int().min(1_000).default(40_000).describe('Staging trigger, in characters.'),
   cacheTtlSeconds: z.coerce.number().int().min(0).default(900).describe('Response cache TTL (0 disables).'),
@@ -157,6 +159,7 @@ let _config: ServerConfig | undefined;
 export function getServerConfig(): ServerConfig {
   _config ??= parseEnvConfig(ServerConfigSchema, {
     catalogRefreshHours: 'ILOSTAT_CATALOG_REFRESH_HOURS',
+    clampLimits: 'ILOSTAT_CLAMP_LIMITS',
     maxRows: 'ILOSTAT_MAX_ROWS',
     previewChars: 'ILOSTAT_PREVIEW_CHARS',
     cacheTtlSeconds: 'ILOSTAT_CACHE_TTL_SECONDS',
@@ -167,11 +170,11 @@ export function getServerConfig(): ServerConfig {
 }
 ```
 
-`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`ILOSTAT_MAX_ROWS`) not the path (`maxRows`). Throws `ConfigurationError`, which the framework prints as a clean startup banner. No variable is required: the upstream APIs are keyless.
+`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`ILOSTAT_MAX_ROWS`) not the path (`maxRows`). `dataframeDropEnabled()` reads only the drop gate before registration and treats invalid values as off. `initIlostatServices()` parses all settings in `setup()`, where the framework prints a startup banner on `ConfigurationError`. No variable is required: the upstream APIs are keyless.
 
 `CANVAS_PROVIDER_TYPE` is a framework variable, not part of this schema: `src/index.ts` loads `.env`, then sets it to `duckdb` when unset or blank, before `createApp()` runs. `none` turns dataframes off and registers the three dataframe tools disabled.
 
-For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false/1/0/yes/no/on/off` and rejects anything else, so `=false` actually disables.
+For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` (any case) and rejects anything else, so `=false` actually disables.
 
 ### Server identity and instructions
 
@@ -181,11 +184,12 @@ For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("
 await createApp({
   name: 'ilostat-mcp-server',
   title: 'ilostat-mcp-server', // display identity is the machine name, never Title Case
-  tools: buildToolDefinitions({ canvasEnabled, dropEnabled: dataframeDropEnabled }),
+  tools: buildToolDefinitions({ canvasEnabled, dropEnabled: dataframeDropEnabled() }),
   resources: [],
   prompts: [],
   skills: 'skills', // served as skill://ilostat-guide/SKILL.md
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   instructions: buildInstructions({ canvasEnabled }),
   setup(core) {
     initIlostatServices({ canvas: core.canvas }).catalog.start();
@@ -228,7 +232,7 @@ Handlers receive a unified `ctx` object. Key properties:
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
+**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches the same failures the same way, as `data.retryable`, unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 Existing handler and service tests assert recovery hints directly, before the framework formats an error, so those throws retain `ctx.recoveryFor`. New wire-level assertions use `runToolContract`, which applies the declared recovery automatically.
 
@@ -262,7 +266,7 @@ throw new Error('Item not found');           // → NotFound
 throw new Error('Invalid query format');     // → ValidationError
 
 // McpError — when no factory exists for the code
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 throw new McpError(JsonRpcErrorCode.InitializationFailed, 'Connection failed', { pool: 'primary' });
 ```
 
@@ -389,7 +393,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -411,11 +415,11 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 ## Bundling
 
-`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips four classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs — `framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package's root, and `SKILL.md` anywhere (a `skills/` deeper in a package, like the MCP SDK's `dist/ext/skills/` runtime modules, is runtime code and ships); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp`, which records the packing machine's paths — compiled `*.node` addons stay; and build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, and config bases, and `better-sqlite3`'s `deps/` and `src/` C sources. `clean-mcpb.ts` and `lint-packaging.ts` carry the same agent-doc selector, and `tests/scripts/bundle-agent-docs.test.ts` holds the pair to it: the runtime `skills/` modules stay, package-root agent docs go. This server's bundle therefore ships portable and without the DuckDB native binding, so `manifest.json` fixes `CANVAS_PROVIDER_TYPE=none`: the three dataframe tools are not listed in the bundle, query and compare page their rows with `next_offset` and say they are not staged, and every other tool works normally. `CANVAS_PROVIDER_TYPE` is not a user option there. MCPB is stdio-only; the npm, Docker, and HTTP installs are unaffected.
+`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips five classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs — `framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package's root, and `SKILL.md` anywhere (a `skills/` deeper in a package, like the MCP SDK's `dist/ext/skills/` runtime modules, is runtime code and ships); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp`, which records the packing machine's paths — compiled `*.node` addons stay; build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, and config bases, and `better-sqlite3`'s `deps/` and `src/` C sources, and dependency test suites (package-root `test/`, `tests/`, `__tests__/` and test or spec scripts). `clean-mcpb.ts` and `lint-packaging.ts` carry the same agent-doc selector, and `tests/scripts/bundle-agent-docs.test.ts` holds the pair to it: the runtime `skills/` modules stay, package-root agent docs go. This server's bundle therefore ships portable and without the DuckDB native binding, so `manifest.json` fixes `CANVAS_PROVIDER_TYPE=none`: the three dataframe tools are not listed in the bundle, query and compare page their rows with `next_offset` and say they are not staged, and every other tool works normally. `CANVAS_PROVIDER_TYPE` is not a user option there. MCPB is stdio-only; the npm, Docker, and HTTP installs are unaffected.
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 
-**README install badges** (Claude Desktop `.mcpb`, Cursor, VS Code) and the `base64` / `encodeURIComponent` config-generation commands are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
+**README install badges** (Claude Desktop `.mcpb`, Codex, GitHub Copilot) and the `encodeURIComponent` config-generation command are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
 
 ---
 
@@ -457,7 +461,7 @@ security: false                            # optional — true ONLY for a source
 ```ts
 // Framework — z is re-exported, no separate zod import needed
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 
 // Server's own code — via path alias
 import { getMyService } from '@/services/my-domain/my-service.js';
@@ -467,7 +471,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
@@ -478,7 +482,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 - [ ] If wrapping external API: tests include at least one sparse payload case with omitted upstream fields
 - [ ] Registered in `createApp()` arrays (directly or via barrel exports)
 - [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
-- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, Cursor, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
+- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
 - [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = the unscoped repo name (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
 - [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable (API key, contact email, instance URL) is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env` — an empty value replaces the user's exported key and is read as unset
 - [ ] `.claude-plugin/plugin.json` populated — `name`, `version`, `description`, `author`, `repository`, `license`, `keywords` from `package.json`; inline `mcpServers` entry keyed by the unscoped repo name. Every user-supplied variable is declared under `userConfig` (`type`, `title`, `description`; `sensitive: true` for keys and tokens; `required: true` or `default: ""`) and referenced from `env` as `"KEY": "${user_config.<option>}"` — mirror the `user_config` block in `manifest.json`. Never write `"KEY": ""` into `env`

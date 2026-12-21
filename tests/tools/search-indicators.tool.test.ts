@@ -870,15 +870,12 @@ describe('limit past the page cap', () => {
     });
   });
 
-  it('rejects limit 1,001 as invalid arguments naming limit and 1,000', async () => {
+  it('clamps above the old ceiling on both surfaces', async () => {
+    wireServices();
     const result = await runToolContract(searchIndicatorsTool, { limit: 1001 });
-    expect(result.isError).toBe(true);
-    expect(result.structuredContent).toMatchObject({
-      error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
-    });
-    const text = contentText(result);
-    expect(text).toContain('limit');
-    expect(text).toContain('1,000');
+    const notice = 'limit 1001 was applied as 50, the per-call page cap.';
+    expect(result.structuredContent).toMatchObject({ cap: 50, notice });
+    expect(contentText(result)).toContain(notice);
   });
 
   it.each([
@@ -957,7 +954,7 @@ describe('form-client inputs', () => {
     expect(() => searchIndicatorsTool.input.parse({ frequency: 'annual' })).toThrow();
     expect(() => searchIndicatorsTool.input.parse({ frequency: 'q' })).toThrow();
     expect(() => searchIndicatorsTool.input.parse({ limit: 0 })).toThrow();
-    expect(() => searchIndicatorsTool.input.parse({ limit: 1001 })).toThrow();
+    expect(searchIndicatorsTool.input.parse({ limit: 1001 }).limit).toBe(1001);
     expect(searchIndicatorsTool.input.parse({ limit: 1000 }).limit).toBe(1000);
     expect(() => searchIndicatorsTool.input.parse({ aggregates_only: 'yes' })).toThrow();
     expect(searchIndicatorsTool.input.parse({})).toEqual({ aggregates_only: false, limit: 10 });
@@ -1275,7 +1272,7 @@ describe('contract envelope (runToolContract)', () => {
 
   it('rejects arguments the schema refuses as InvalidParams', async () => {
     wireServices();
-    const result = await runToolContract(searchIndicatorsTool, { limit: 5000 });
+    const result = await runToolContract(searchIndicatorsTool, { limit: 0.5 });
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
       error: { code: JsonRpcErrorCode.InvalidParams },

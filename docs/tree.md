@@ -1,6 +1,6 @@
 # ilostat-mcp-server - Directory Structure
 
-Generated on: 2026-11-16 06:13:23
+Generated on: 2026-12-21 16:41:05
 
 ```text
 ilostat-mcp-server/
@@ -157,6 +157,7 @@ ilostat-mcp-server/
 │   │   │   │   ├── list-reference.tool.ts
 │   │   │   │   ├── query-indicator.tool.ts
 │   │   │   │   └── search-indicators.tool.ts
+│   │   │   ├── count-input.ts
 │   │   │   ├── observation-output.ts
 │   │   │   └── tool-helpers.ts
 │   │   └── server-instructions.ts
@@ -314,6 +315,7 @@ ilostat-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

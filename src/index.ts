@@ -5,7 +5,7 @@
  */
 
 import { createApp } from '@cyanheads/mcp-ts-core';
-import { getServerConfig } from '@/config/server-config.js';
+import { dataframeDropEnabled } from '@/config/server-config.js';
 import { buildInstructions } from '@/mcp-server/server-instructions.js';
 import { buildToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
 import { disposeIlostatServices, initIlostatServices } from '@/services/ilostat-services.js';
@@ -24,12 +24,11 @@ try {
 // CANVAS_PROVIDER_TYPE=none to turn dataframes off.
 process.env.CANVAS_PROVIDER_TYPE ||= 'duckdb';
 const canvasEnabled = process.env.CANVAS_PROVIDER_TYPE !== 'none';
-const { dataframeDropEnabled } = getServerConfig();
 
 await createApp({
   name: 'ilostat-mcp-server',
   title: 'ilostat-mcp-server',
-  tools: buildToolDefinitions({ canvasEnabled, dropEnabled: dataframeDropEnabled }),
+  tools: buildToolDefinitions({ canvasEnabled, dropEnabled: dataframeDropEnabled() }),
   resources: [],
   prompts: [],
   // Published agent skills under ./skills, served as skill:// resources.
@@ -37,6 +36,7 @@ await createApp({
   // No tool asks the caller for input mid-handler, so every HTTP request can land on
   // any instance. MCP_SESSION_MODE still overrides this when it carries a value.
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   instructions: buildInstructions({ canvasEnabled }),
   setup(core) {
     initIlostatServices({ canvas: core.canvas }).catalog.start();

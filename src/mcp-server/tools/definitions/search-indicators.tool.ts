@@ -8,6 +8,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { applyLimit, pageLimit } from '@/mcp-server/tools/count-input.js';
 import { blankAsUnset, FREQUENCY_NAMES, labelWithCode } from '@/mcp-server/tools/tool-helpers.js';
 import { cursorOffset } from '@/services/catalog/paging.js';
 import { searchIndicators } from '@/services/catalog/search.js';
@@ -16,8 +17,6 @@ import { getIlostatServices } from '@/services/ilostat-services.js';
 
 /** Hits one page returns; a larger `limit` is applied as this. */
 const PAGE_CAP = 50;
-/** The largest `limit` accepted; past it the value is rejected, not applied. */
-const LIMIT_CEILING = 1_000;
 
 const CodeLabelSchema = (what: string) =>
   z
@@ -85,17 +84,7 @@ export const searchIndicatorsTool = tool('ilostat_search_indicators', {
       .describe(
         'Keep only datasets carrying World, regional, or income-group rows, dropping indicators with none.',
       ),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(LIMIT_CEILING, {
-        message: `limit must be at most 1,000; any value past the page cap (${PAGE_CAP}) is applied as that cap.`,
-      })
-      .default(10)
-      .describe(
-        `Hits per page, at most ${PAGE_CAP}; a larger value, up to 1,000, is applied as ${PAGE_CAP} and the notice says so.`,
-      ),
+    limit: pageLimit('Hits', PAGE_CAP, 10),
     cursor: blankAsUnset(z.string().max(256).optional()).describe(
       "Opaque continuation token: the previous page's next_cursor, passed unchanged.",
     ),
@@ -229,7 +218,7 @@ export const searchIndicatorsTool = tool('ilostat_search_indicators', {
       );
     }
 
-    const limit = Math.min(input.limit, PAGE_CAP);
+    const limit = applyLimit(ctx, 'ilostat_search_indicators', 'limit', input.limit, PAGE_CAP);
     const clamp =
       limit < input.limit
         ? `limit ${input.limit} was applied as ${limit}, the per-call page cap.`

@@ -13,7 +13,7 @@
  * registration; zero rows, the `row_limit` and `preview` bounds (preview 0
  * included), and a blank `register_as`; a `row_limit` or `preview` past the
  * per-call cap (10,000, or a lower `CANVAS_DEFAULT_ROW_LIMIT`) applied as it and
- * echoed in `applied_limits`, with the 1,000,000 ceiling still rejected; the
+ * echoed in `applied_limits`, including past 1,000,000; the
  * inline size budget, which cuts whole rows in order by the larger of their JSON
  * and table-line lengths plus their separators, and names the widest column of a
  * lone oversized row with a `substr()` part size that reads it whole, or fewer
@@ -834,6 +834,32 @@ describe('a SELECT over a staged dataframe', () => {
   });
 });
 
+it('renders numeric aliases in projection order', async () => {
+  wireCanvas();
+  const result = await runToolContract(dataframeQueryTool, { sql: 'SELECT 7 AS "9", 8 AS "2"' });
+  expect(result.structuredContent).toMatchObject({
+    columns: ['9', '2'],
+    rows: [{ '9': 7, '2': 8 }],
+  });
+  expect(contentText(result)).toContain('| 9 | 2 |\n| --- | --- |\n| 7 | 8 |');
+});
+
+it.each(['//', '%'])('recovers from %s by zero without changing settings', async (op) => {
+  wireCanvas();
+  const bad = await runToolContract(dataframeQueryTool, { sql: `SELECT 7 ${op} 0 AS n` });
+  expect(bad.structuredContent).toMatchObject({
+    error: {
+      data: { reason: 'sql_execution_error', recovery: { hint: expect.stringContaining('TRY(') } },
+    },
+  });
+  expect(contentText(bad)).toContain('TRY(');
+  expect(contentText(bad)).not.toContain('SET ');
+  const good = await runToolContract(dataframeQueryTool, {
+    sql: `SELECT 7 ${op} 2 AS n, TRY(7 ${op} 0) AS z`,
+  });
+  expect(good.structuredContent).toMatchObject({ rows: [{ n: op === '//' ? 3 : 1, z: null }] });
+});
+
 describe('row_limit and preview past the per-call cap', () => {
   const ROW_LIMIT_CLAMP = 'row_limit 10001 was applied as 10000, the per-call row cap.';
 
@@ -842,6 +868,25 @@ describe('row_limit and preview past the per-call cap', () => {
     resetConfig({ CANVAS_DEFAULT_ROW_LIMIT: String(cap) });
     wireCanvas({}, memoryCanvas({ defaultRowLimit: cap }));
   }
+
+  it('logs each explicit reduction once and leaves low deployment defaults alone', async () => {
+    wireLowCap(500);
+    const ctx = newContext();
+    const log = vi.spyOn(ctx.log, 'info');
+    await runQuery({ sql: 'SELECT 1 AS n' }, ctx);
+    expect(log).not.toHaveBeenCalledWith('Applied count cap', expect.anything());
+    await runQuery({ sql: 'SELECT 1 AS n', row_limit: 501, preview: 502 }, ctx);
+    expect(log.mock.calls.filter(([message]) => message === 'Applied count cap')).toEqual([
+      [
+        'Applied count cap',
+        { tool: 'ilostat_dataframe_query', field: 'row_limit', requested: 501, cap: 500 },
+      ],
+      [
+        'Applied count cap',
+        { tool: 'ilostat_dataframe_query', field: 'preview', requested: 502, cap: 500 },
+      ],
+    ]);
+  });
 
   it('applies a row_limit and preview past 10,000 as the cap, naming both clamps on both surfaces', async () => {
     wireCanvas();
@@ -867,7 +912,7 @@ describe('row_limit and preview past the per-call cap', () => {
     expect(text).toContain('**Applied limits:** row_limit 10000 · preview 10000');
   });
 
-  it('applies row_limit 1,000,000 as the cap and rejects 1,000,001 naming row_limit and 1,000,000', async () => {
+  it('applies the same cap at and beyond the old ceiling', async () => {
     wireCanvas();
     const applied = await runToolContract(dataframeQueryTool, {
       sql: 'SELECT 1 AS x',
@@ -879,17 +924,16 @@ describe('row_limit and preview past the per-call cap', () => {
       notice: 'row_limit 1000000 was applied as 10000, the per-call row cap.',
     });
 
-    const rejected = await runToolContract(dataframeQueryTool, {
+    const large = await runToolContract(dataframeQueryTool, {
       sql: 'SELECT 1 AS x',
       row_limit: 1_000_001,
+      preview: 1e20,
     });
-    expect(rejected.isError).toBe(true);
-    expect(rejected.structuredContent).toMatchObject({
-      error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+    expect(large.structuredContent).toMatchObject({
+      applied_limits: appliedLimits(10000),
+      notice: expect.stringContaining('preview 100000000000000000000 was applied as 10000'),
     });
-    const text = contentText(rejected);
-    expect(text).toContain('row_limit');
-    expect(text).toContain('1,000,000');
+    expect(contentText(large)).toContain('row_limit 1000001 was applied as 10000');
   });
 
   it('applies a preview past row_limit as row_limit', async () => {
@@ -1828,7 +1872,7 @@ describe('contract envelope (runToolContract)', () => {
   it.each([
     ['a blank sql', { sql: '   ' }],
     ['row_limit 0', { sql: 'SELECT 1 AS n', row_limit: 0 }],
-    ['row_limit 1,000,001', { sql: 'SELECT 1 AS n', row_limit: 1_000_001 }],
+    ['row_limit fraction', { sql: 'SELECT 1 AS n', row_limit: 1.5 }],
     ['preview -1', { sql: 'SELECT 1 AS n', preview: -1 }],
   ])('rejects %s at the schema on both surfaces', async (_label, args) => {
     wireCanvas();

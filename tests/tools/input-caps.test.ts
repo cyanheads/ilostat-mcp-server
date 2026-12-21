@@ -1,8 +1,6 @@
 /**
  * @fileoverview Length caps on every free-text and code string input, and the
- * hard ceilings on the page-size `limit` inputs: each field accepts a value at its
- * cap and rejects one character (or one unit) more as invalid arguments naming the
- * field, before the handler runs, so no upstream call or catalog load is made.
+ * count policies for page and SQL inputs.
  * The row-paging inputs of query and compare reject a count below their minimum
  * or a fraction the same way, and the query `limit` advertises no maximum.
  * @module tests/tools/input-caps.test
@@ -11,8 +9,9 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { compareGeographiesTool } from '@/mcp-server/tools/definitions/compare-geographies.tool.js';
+import { dataframeQueryTool } from '@/mcp-server/tools/definitions/dataframe-query.tool.js';
 import { describeIndicatorTool } from '@/mcp-server/tools/definitions/describe-indicator.tool.js';
 import { listReferenceTool } from '@/mcp-server/tools/definitions/list-reference.tool.js';
 import { queryIndicatorTool } from '@/mcp-server/tools/definitions/query-indicator.tool.js';
@@ -175,42 +174,87 @@ describe('ilostat_query_indicator dataset_ids (batch ceiling 100)', () => {
   );
 });
 
-/** Page-size limits: a value past the page cap is applied as the cap, up to a hard ceiling. */
-const LIMIT_CEILINGS = [
-  { tool: searchIndicatorsTool, args: {}, cap: 50, ceiling: 1_000 },
-  { tool: listReferenceTool, args: TOPIC, cap: 500, ceiling: 10_000 },
-] as const;
-
-describe.each(LIMIT_CEILINGS)(
-  '$tool.name limit (page cap $cap, ceiling $ceiling)',
-  ({ tool, args, cap, ceiling }) => {
-    it('accepts the ceiling, to be applied as the page cap', () => {
-      const parsed = tool.input.safeParse({ ...args, limit: ceiling });
-      expect(parsed.success).toBe(true);
-      expect(tool.input.safeParse({ ...args, limit: cap + 1 }).success).toBe(true);
-    });
-
-    it('rejects one more than the ceiling as invalid arguments naming the field, on both surfaces', async () => {
-      const result = await runToolContract(tool, { ...args, limit: ceiling + 1 } as never);
-      expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({
-        error: {
-          code: JsonRpcErrorCode.InvalidParams,
-          data: {
-            reason: 'invalid_arguments',
-            issues: [{ code: 'too_big', maximum: ceiling, path: ['limit'] }],
-          },
-        },
-      });
-      const text = result.content
-        .map((block) => (block.type === 'text' ? block.text : ''))
-        .join('');
-      expect(text).toContain(
-        `limit must be at most ${ceiling.toLocaleString('en-US')}; any value past the page cap (${cap}) is applied as that cap.`,
-      );
-    });
+describe.each([
+  { tool: searchIndicatorsTool, args: {}, field: 'limit', cap: 50, defaultValue: 10 },
+  { tool: listReferenceTool, args: TOPIC, field: 'limit', cap: 500, defaultValue: 50 },
+  {
+    tool: queryIndicatorTool,
+    args: { dataset_ids: [UNE] },
+    field: 'limit',
+    cap: 5000,
+    defaultValue: 50,
   },
-);
+  {
+    tool: dataframeQueryTool,
+    args: { sql: 'SELECT 1' },
+    field: 'row_limit',
+    cap: 10000,
+    defaultValue: 1000,
+  },
+  {
+    tool: dataframeQueryTool,
+    args: { sql: 'SELECT 1', row_limit: 10000 },
+    field: 'preview',
+    cap: 10000,
+    defaultValue: undefined,
+  },
+])('$tool.name $field', ({ tool, args, field, cap, defaultValue }) => {
+  it('advertises the default and accepts all larger whole counts', () => {
+    const property = z.toJSONSchema(tool.input, { io: 'input' }).properties?.[field];
+    expect(property).toMatchObject({ type: 'integer', minimum: field === 'preview' ? 0 : 1 });
+    expect(property).not.toHaveProperty('maximum');
+    if (defaultValue === undefined) expect(property).not.toHaveProperty('default');
+    else expect(property).toHaveProperty('default', defaultValue);
+    for (const n of [cap, cap + 1, 1_000_001, 1e20])
+      expect(tool.input.safeParse({ ...args, [field]: n }).success).toBe(true);
+  });
+  it('advertises and enforces the cap when clamping is disabled', async () => {
+    vi.resetModules();
+    vi.stubEnv('ILOSTAT_CLAMP_LIMITS', 'false');
+    try {
+      const { buildToolDefinitions } = await import('@/mcp-server/tools/definitions/index.js');
+      const strict: AnyTool | undefined = buildToolDefinitions({
+        canvasEnabled: true,
+        dropEnabled: false,
+      }).find((t) => t.name === tool.name);
+      if (!strict) throw new Error(tool.name);
+      expect(z.toJSONSchema(strict.input, { io: 'input' }).properties?.[field]).toMatchObject({
+        maximum: cap,
+      });
+      expect(strict.input.safeParse(args).success).toBe(true);
+      expect(strict.input.safeParse({ ...args, [field]: cap }).success).toBe(true);
+      for (const n of [cap + 1, 1_000_001, 1e20]) {
+        const result = await runToolContract(strict, { ...args, [field]: n } as never);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            data: {
+              reason: 'invalid_arguments',
+              issues: [{ code: 'too_big', maximum: cap, path: [field] }],
+            },
+          },
+        });
+        expect(result.content).toContainEqual(
+          expect.objectContaining({ text: expect.stringContaining(field) }),
+        );
+      }
+      if (field === 'preview') {
+        expect(strict.input.safeParse({ ...args, row_limit: 2, preview: 0 }).success).toBe(true);
+        const result = await runToolContract(strict, {
+          ...args,
+          row_limit: 2,
+          preview: 3,
+        } as never);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            data: { reason: 'invalid_arguments', issues: [{ maximum: 2, path: ['preview'] }] },
+          },
+        });
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
 
 /** Row paging: query applies any limit past its page cap as the cap, so it advertises no maximum. */
 describe('ilostat_query_indicator and ilostat_compare_geographies paging inputs', () => {

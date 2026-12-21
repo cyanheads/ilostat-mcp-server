@@ -499,9 +499,9 @@ describe('paging', () => {
     expect(http.calls).toHaveLength(0);
   });
 
-  it('bounds limit to 1–10,000 at the schema, defaulting to 50', () => {
+  it('accepts positive limits, defaulting to 50', () => {
     expect(() => listReferenceTool.input.parse({ topic: 'sexes', limit: 0 })).toThrow();
-    expect(() => listReferenceTool.input.parse({ topic: 'sexes', limit: 10_001 })).toThrow();
+    expect(listReferenceTool.input.parse({ topic: 'sexes', limit: 10_001 }).limit).toBe(10_001);
     expect(listReferenceTool.input.parse({ topic: 'sexes', limit: 10_000 }).limit).toBe(10_000);
     expect(listReferenceTool.input.parse({ topic: 'sexes' }).limit).toBe(50);
   });
@@ -579,15 +579,12 @@ describe('limit past the page cap', () => {
     expect(enrichment).toEqual({ truncated: false, shown: 4, cap: 500 });
   });
 
-  it('rejects limit 10,001 as invalid arguments naming limit and 10,000', async () => {
-    const result = await runToolContract(listReferenceTool, { topic: 'sexes', limit: 10_001 });
-    expect(result.isError).toBe(true);
-    expect(result.structuredContent).toMatchObject({
-      error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
-    });
-    const text = contentText(result);
-    expect(text).toContain('limit');
-    expect(text).toContain('10,000');
+  it('clamps above the old ceiling on both surfaces', async () => {
+    wireServices();
+    const result = await runToolContract(listReferenceTool, { topic: 'sexes', limit: 10001 });
+    const notice = 'limit 10001 was applied as 500, the per-call page cap.';
+    expect(result.structuredContent).toMatchObject({ cap: 500, notice });
+    expect(contentText(result)).toContain(notice);
   });
 
   it.each([

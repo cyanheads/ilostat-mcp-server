@@ -11,12 +11,13 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { getServerConfig } from '@/config/server-config.js';
+import { applyLimit, countInput } from '@/mcp-server/tools/count-input.js';
 import { blankAsUnset, dataframeNameInput, tableCell } from '@/mcp-server/tools/tool-helpers.js';
 import {
   evictionNotice,
   queryRowCap,
   requireCanvasBridge,
-  STAGING_ROW_BUDGET,
 } from '@/services/canvas-bridge/canvas-bridge.js';
 
 type ResultRow = Record<string, unknown>;
@@ -136,42 +137,54 @@ export const dataframeQueryTool = tool('ilostat_dataframe_query', {
     'Run a single-statement SELECT against the df_<id> dataframes staged by ilostat_query_indicator and ilostat_compare_geographies or stored by an earlier register_as. Inspect a dataframe with ilostat_dataframe_describe first; its column schema is what the SQL has to match. Read-only: writes, DDL, DROP, COPY, PRAGMA, ATTACH, file references, file-reading table functions, and functions that read engine settings or name a table from a string are rejected, and system catalogs (information_schema, pg_catalog, sqlite_master, duckdb_*) are denied. Breakdown versions overlap (AGE_YTHADULT_*, AGE_AGGREGATE_*, AGE_10YRBANDS_*, AGE_5YRBANDS_*, AGE_YTHBANDS_*, AGE_CLDVERSION_*; ECO_SECTOR_*, ECO_AGGREGATE_*, ECO_ISIC4_*, ECO_ISIC3_*), so filter to one version before summing. Optional register_as stores the result as a new dataframe with a fresh TTL.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
-  input: z.object({
-    sql: z
-      .string()
-      .trim()
-      .min(1)
-      .max(20_000, {
-        message:
-          'sql must be at most 20,000 characters; shorten it, or split the analysis into steps chained with register_as.',
-      })
-      .describe(
-        'One SELECT over df_<id> tables (DuckDB SQL: joins, aggregates, window functions, CTEs), at most 20,000 characters. BIGINT results such as COUNT or SUM of integers serialize as strings; CAST to DOUBLE for inline arithmetic.',
+  input: z
+    .object({
+      sql: z
+        .string()
+        .trim()
+        .min(1)
+        .max(20_000, {
+          message:
+            'sql must be at most 20,000 characters; shorten it, or split the analysis into steps chained with register_as.',
+        })
+        .describe(
+          'One SELECT over df_<id> tables (DuckDB SQL: joins, aggregates, window functions, CTEs), at most 20,000 characters. BIGINT results such as COUNT or SUM of integers serialize as strings; CAST to DOUBLE for inline arithmetic.',
+        ),
+      register_as: blankAsUnset(dataframeNameInput('register_as').optional()).describe(
+        'Store the result as a new dataframe under this name (df_XXXXX_XXXXX: letters and digits, five in each part; stored uppercased after df_) with a fresh TTL, to chain analyses. A result over 1,000,000 rows is refused, and storing one can evict the oldest dataframes, which evicted names.',
       ),
-    register_as: blankAsUnset(dataframeNameInput('register_as').optional()).describe(
-      'Store the result as a new dataframe under this name (df_XXXXX_XXXXX: letters and digits, five in each part; stored uppercased after df_) with a fresh TTL, to chain analyses. A result over 1,000,000 rows is refused, and storing one can evict the oldest dataframes, which evicted names.',
-    ),
-    preview: z
-      .number()
-      .int()
-      .min(0)
-      .optional()
-      .describe(
-        'Rows returned inline; defaults to row_limit, and a larger value is applied as row_limit. Inline rows also stop at a size budget (applied_limits.preview_chars). Set lower when register_as keeps the full result.',
-      ),
-    row_limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(STAGING_ROW_BUDGET, {
-        message:
-          'row_limit must be at most 1,000,000; any value past the per-call row cap is applied as that cap.',
-      })
-      .optional()
-      .describe(
-        `Cap on rows materialized; defaults to ${grouped(DEFAULT_ROW_LIMIT)}, or the per-call cap when that is lower. The per-call cap is 10,000, or the lower cap the deployment sets; a larger value, up to 1,000,000, is applied as that cap. A query matching more stops at the cap and row_count_capped is true; register_as keeps the full result.`,
-      ),
-  }),
+      preview: z
+        .lazy(() => countInput(0, queryRowCap()))
+        .optional()
+        .describe(
+          'Rows returned inline, defaulting to the applied row_limit and bounded by it. Inline rows stop at applied_limits.preview_chars. Use zero to omit inline rows while register_as stores the full result.',
+        ),
+      row_limit: z
+        .lazy(() =>
+          countInput(1, queryRowCap()).default(() => Math.min(DEFAULT_ROW_LIMIT, queryRowCap())),
+        )
+        .describe(
+          'Cap on rows materialized, at most 10,000 or the lower deployment cap. A query matching more stops at the cap and row_count_capped is true. register_as keeps the full result.',
+        ),
+    })
+    .check(({ value, issues }) => {
+      if (
+        !getServerConfig().clampLimits &&
+        value.preview !== undefined &&
+        value.preview > value.row_limit &&
+        value.preview <= queryRowCap()
+      ) {
+        issues.push({
+          code: 'too_big',
+          origin: 'number',
+          maximum: value.row_limit,
+          inclusive: true,
+          path: ['preview'],
+          input: value.preview,
+          message: `preview cannot exceed row_limit (${value.row_limit}).`,
+        });
+      }
+    }),
 
   output: z.object({
     columns: z.array(z.string()).describe('Column names in projection order.'),
@@ -282,7 +295,7 @@ export const dataframeQueryTool = tool('ilostat_dataframe_query', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The SELECT prepared but failed on the data.',
       recovery:
-        'Wrap the failing cast in TRY_CAST, or filter out the rows the error message names before converting them.',
+        'Use TRY(expression) to return NULL on arithmetic errors such as division by zero, TRY_CAST for failed casts, or filter out the offending rows.',
       severity: 'notice',
       thrownBy: 'service',
     },
@@ -353,10 +366,22 @@ export const dataframeQueryTool = tool('ilostat_dataframe_query', {
   async handler(input, ctx) {
     const bridge = requireCanvasBridge();
     const rowCap = queryRowCap();
-    const rowLimit = Math.min(input.row_limit ?? DEFAULT_ROW_LIMIT, rowCap);
-    const preview = Math.min(input.preview ?? rowLimit, rowLimit);
+    const rowLimit = applyLimit(
+      ctx,
+      'ilostat_dataframe_query',
+      'row_limit',
+      input.row_limit,
+      rowCap,
+    );
+    const preview = applyLimit(
+      ctx,
+      'ilostat_dataframe_query',
+      'preview',
+      input.preview ?? rowLimit,
+      rowLimit,
+    );
     const clamps: string[] = [];
-    if (input.row_limit !== undefined && rowLimit < input.row_limit) {
+    if (rowLimit < input.row_limit) {
       clamps.push(`row_limit ${input.row_limit} was applied as ${rowLimit}, the per-call row cap.`);
     }
     if (input.preview !== undefined && preview < input.preview) {
@@ -375,17 +400,16 @@ export const dataframeQueryTool = tool('ilostat_dataframe_query', {
     const fit = fitToBudget(result.columns, result.rows, budget);
     const rows = fit.rows;
     const shown = rows.length;
-    const previewBinds = preview < rowLimit;
-    const cap = previewBinds ? preview : rowLimit;
-    const lever = previewBinds
-      ? 'raise preview'
-      : rowLimit < rowCap
-        ? `raise row_limit (up to ${grouped(rowCap)})`
-        : undefined;
+    const lever =
+      preview < rowLimit
+        ? 'raise preview'
+        : rowLimit < rowCap
+          ? `raise row_limit (up to ${grouped(rowCap)})`
+          : undefined;
     ctx.enrich({
       truncated: false,
       shown,
-      cap,
+      cap: preview,
       applied_limits: { row_limit: rowLimit, preview, preview_chars: budget },
     });
     const sizeNote = fit.cut
@@ -418,7 +442,7 @@ export const dataframeQueryTool = tool('ilostat_dataframe_query', {
       }
     }
     if (guidance) {
-      ctx.enrich.truncated({ shown, cap, guidance: [...clamps, guidance].join(' ') });
+      ctx.enrich.truncated({ shown, cap: preview, guidance: [...clamps, guidance].join(' ') });
     } else if (result.rowCount === 0) {
       ctx.enrich.notice(
         [
@@ -464,11 +488,15 @@ export const dataframeQueryTool = tool('ilostat_dataframe_query', {
       lines.push(`${empty} Columns: ${result.columns.map(resultCell).join(', ')}`);
       return [{ type: 'text', text: lines.join('\n') }];
     }
+    // SQL projection order wins over JavaScript's numeric key ordering.
+    const keys = new Set(result.columns);
+    for (const row of result.rows) for (const key of Object.keys(row)) keys.add(key);
+    const columns = [...keys];
     lines.push(
-      `| ${result.columns.map(resultCell).join(' | ')} |`,
-      `| ${result.columns.map(() => '---').join(' | ')} |`,
+      `| ${columns.map(resultCell).join(' | ')} |`,
+      `| ${columns.map(() => '---').join(' | ')} |`,
     );
-    for (const row of result.rows) lines.push(tableRow(result.columns, row));
+    for (const row of result.rows) lines.push(tableRow(columns, row));
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

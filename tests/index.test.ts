@@ -38,7 +38,11 @@ vi.mock('@cyanheads/mcp-ts-core', async (importOriginal) => ({
   }),
 }));
 
-const ENV_KEYS = ['CANVAS_PROVIDER_TYPE', 'ILOSTAT_DATAFRAME_DROP_ENABLED'] as const;
+const ENV_KEYS = [
+  'CANVAS_PROVIDER_TYPE',
+  'ILOSTAT_DATAFRAME_DROP_ENABLED',
+  'ILOSTAT_MAX_ROWS',
+] as const;
 const savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
 
 /** A `process.loadEnvFile` failure carrying a filesystem error code. */
@@ -75,7 +79,7 @@ async function boot(canvasProviderType?: string) {
 }
 
 describe('src/index.ts', () => {
-  it('hands createApp() the identity (name and title, both ilostat-mcp-server) and nothing more', async () => {
+  it('configures the server identity and the opt-in reporting endpoint', async () => {
     const { options } = await boot();
     expect(Object.keys(options).sort()).toEqual(
       [
@@ -89,6 +93,7 @@ describe('src/index.ts', () => {
         'teardown',
         'title',
         'tools',
+        'usageReporting',
       ].sort(),
     );
     expect(options).toMatchObject({
@@ -98,6 +103,7 @@ describe('src/index.ts', () => {
       prompts: [],
       skills: 'skills',
       sessionMode: 'stateless',
+      usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
     });
   });
 
@@ -169,6 +175,18 @@ describe('.env', () => {
 });
 
 describe('setup and teardown', () => {
+  it.each(['ILOSTAT_DATAFRAME_DROP_ENABLED', 'ILOSTAT_MAX_ROWS'])(
+    'leaves invalid %s for the framework startup error boundary and keeps drop disabled',
+    async (key) => {
+      process.env[key] = 'invalid';
+      const { options, buildToolDefinitions } = await boot();
+      expect(options.tools).toEqual(
+        buildToolDefinitions({ canvasEnabled: true, dropEnabled: false }),
+      );
+      expect(() => options.setup?.({} as CoreServices)).toThrow(key);
+    },
+  );
+
   it.each([
     ['a canvas', {} as DataCanvas, true],
     ['no canvas', undefined, false],

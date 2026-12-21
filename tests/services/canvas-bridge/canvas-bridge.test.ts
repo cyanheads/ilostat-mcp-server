@@ -407,6 +407,46 @@ describe('routeRows with dataframes off', () => {
 });
 
 describe('routeRows with a canvas', () => {
+  it('counts a roomy preview ending exactly at maxRows as complete', async () => {
+    const source = rowSource(10);
+    const outcome = await route(newBridge(tracked(memoryCanvas())), newContext(), source.rows, {
+      limit: 5,
+      maxRows: 10,
+      previewChars: ROOMY,
+    });
+    expect(outcome).toEqual({ kind: 'page', rows: rowsFrom(0, 5), ended: true, nextOffset: 5 });
+    expect(source.state).toEqual({ pulled: 10, closed: true });
+  });
+
+  it.each([
+    [11, 5, ROOMY],
+    [500, 10, ROOMY],
+    [500, 5, 10 * ROW_CHARS],
+    [500, 11, ROOMY],
+  ])(
+    'bounds a %i-row preview with limit %i and budget %i at the proof row',
+    async (size, limit, previewChars) => {
+      const bridge = newBridge(tracked(memoryCanvas()));
+      const ctx = newContext();
+      const source = rowSource(size);
+      const outcome = await route(bridge, ctx, source.rows, { limit, maxRows: 10, previewChars });
+      expect(source.state).toEqual({ pulled: 11, closed: true });
+      expect(outcome).toEqual(
+        limit > 10
+          ? { kind: 'too_large' }
+          : {
+              kind: 'page',
+              rows: rowsFrom(0, limit),
+              nextOffset: limit,
+              ended: false,
+              cause: 'past_ceiling',
+            },
+      );
+      expect(await tableNames(bridge, ctx)).toEqual([]);
+      expect(await metaKeys(ctx)).toEqual([]);
+    },
+  );
+
   it('stages nothing for an exact fit of the budget: no table, no provenance, every row read', async () => {
     const bridge = newBridge(tracked(memoryCanvas()));
     const ctx = newContext();

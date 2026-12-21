@@ -1982,6 +1982,37 @@ describe('routing', () => {
     expect(stream.pulled).toBeLessThan(10_000);
   });
 
+  it('stops a roomy first preview at the row ceiling without caching or inferring missing areas', async () => {
+    const wired = wire({
+      canvas: canvasOn(),
+      routes: [dataRoute(() => usaRows(1_500).response())],
+      observations: { maxRows: 1_000, previewChars: 2_000_000 },
+    });
+    const args = { dataset_ids: [UNE], ref_areas: ['USA', 'KEN'] };
+    const first = await runToolContract(queryIndicatorTool, args);
+    expect(first.structuredContent).toMatchObject({
+      row_count: 1_001,
+      summary: { complete: false },
+      next_offset: 50,
+      truncated: true,
+      shown: 50,
+    });
+    expect(first.structuredContent).not.toHaveProperty('summary.areas_without_rows');
+    expect(first.structuredContent).not.toHaveProperty('dataframe');
+    expect(contentText(first)).toContain('Showing rows 1–50 of at least 1,001');
+    expect(contentText(first)).toContain('### Observations (50 of at least 1001 rows shown)');
+    expect(contentText(first)).toContain('**Summary:** at least 1001 rows · 1 area');
+    expect(contentText(first)).toContain('complete: false');
+    expect(contentText(first)).not.toContain('Areas without rows');
+
+    const crossing = await runToolContract(queryIndicatorTool, { ...args, limit: 1_001 });
+    expect(crossing.structuredContent).toMatchObject({
+      error: { data: { reason: 'result_too_large', maxRows: 1_000 } },
+    });
+    expect(contentText(crossing)).toContain('Narrow the request');
+    expect(dataUrls(wired)).toHaveLength(2);
+  });
+
   it('returns the first page of a result past the row ceiling unstaged, drops the partial table, and stops the transfer', async () => {
     const canvas = canvasOn();
     const stream = usaRows(10_000);

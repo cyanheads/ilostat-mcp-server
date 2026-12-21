@@ -57,6 +57,13 @@
           "default": "86400"
         },
         {
+          "name": "ILOSTAT_CLAMP_LIMITS",
+          "description": "Apply oversized page and SQL counts at their caps with a notice. Set false to advertise the caps and reject larger counts.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "ILOSTAT_DATAFRAME_DROP_ENABLED",
           "description": "Set to true to expose ilostat_dataframe_drop; staged dataframes otherwise expire on their TTL.",
           "format": "boolean",
@@ -129,6 +136,13 @@
           "format": "number",
           "isRequired": false,
           "default": "86400"
+        },
+        {
+          "name": "ILOSTAT_CLAMP_LIMITS",
+          "description": "Apply oversized page and SQL counts at their caps with a notice. Set false to advertise the caps and reject larger counts.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
         },
         {
           "name": "ILOSTAT_DATAFRAME_DROP_ENABLED",

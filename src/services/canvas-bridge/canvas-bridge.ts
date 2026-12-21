@@ -115,8 +115,8 @@ export type RouteOutcome<T> =
   /**
    * Nothing staged. `cause` is set on a first page whose result passed the
    * preview budget or was not read to its end: the canvas is off, staging
-   * failed, or the result passed `maxRows` while staging (the partial table
-   * dropped, reading stopped one row past `maxRows`).
+   * failed, or the first row past `maxRows` stopped the read during preview
+   * or staging. Any partial table is dropped.
    */
   | ({ kind: 'page'; cause?: 'canvas_off' | 'canvas_failed' | 'past_ceiling' } & RoutedPage<T>)
   /** The page reaches past `maxRows` rows of a source that holds more. */
@@ -632,7 +632,11 @@ export class CanvasBridge {
     const keepsGateRecovery = reason === 'denied_function' && data.function === 'current_schema';
     return new McpError(
       error.code,
-      redactPaths(error.message),
+      // DuckDB appends a global settings change that a read-only SELECT cannot run.
+      redactPaths(error.message).replace(
+        /, or SET error_on_division_by_zero=false to return NULL for all divisions by zero\.$/,
+        '.',
+      ),
       { ...data, reason, ...(keepsGateRecovery ? {} : this.recoveryFor(ctx, reason)) },
       { cause: error },
     );
@@ -717,6 +721,8 @@ export async function routeRows<T extends Record<string, unknown>>(
     try {
       for await (const row of options.source) {
         tap.offer(row);
+        // spillover caps registration only. Stop its preview too, without marking the source complete.
+        if (tap.read > maxRows) return;
         yield row;
       }
       tap.ended = true;
@@ -764,7 +770,6 @@ export async function routeRows<T extends Record<string, unknown>>(
         tableName,
         ttlMs: bridge.tableTtlMs,
         signal: ctx.signal,
-        caps: { maxRows },
       });
     } catch (error) {
       if (sourceFailed || ctx.signal.aborted) throw error;
@@ -774,13 +779,13 @@ export async function routeRows<T extends Record<string, unknown>>(
       return await unstaged('canvas_failed');
     }
 
-    if (!spilled.spilled) return { kind: 'page', ...tap.page() };
-    if (spilled.truncated) {
-      await instance.drop(tableName).catch(() => false);
+    if (tap.read > maxRows) {
+      if (spilled.spilled) await instance.drop(tableName).catch(() => false);
       return offset + limit > maxRows
         ? { kind: 'too_large' }
         : { kind: 'page', ...tap.page(), cause: 'past_ceiling' };
     }
+    if (!spilled.spilled) return { kind: 'page', ...tap.page() };
     try {
       const { evicted, meta } = await bridge.admitTable(
         ctx,

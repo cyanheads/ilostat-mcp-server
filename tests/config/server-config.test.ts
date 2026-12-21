@@ -27,6 +27,12 @@ async function loadConfig(value: string | undefined, envVar = 'ILOSTAT_CATALOG_R
 }
 
 describe('getServerConfig', () => {
+  it('defaults to clamping, permits strict counts and rejects malformed switches', async () => {
+    const key = 'ILOSTAT_CLAMP_LIMITS';
+    expect((await loadConfig(undefined, key))().clampLimits).toBe(true);
+    expect((await loadConfig('false', key))().clampLimits).toBe(false);
+    expect(await loadConfig('wrong', key)).toThrow(/ILOSTAT_CLAMP_LIMITS/);
+  });
   it('defaults the catalog refresh interval to 6 hours', async () => {
     expect((await loadConfig(undefined))().catalogRefreshHours).toBe(6);
   });

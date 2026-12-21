@@ -12,6 +12,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { applyLimit, pageLimit } from '@/mcp-server/tools/count-input.js';
 import {
   AreaGroupEchoSchema,
   BasisCountsSchema,
@@ -171,7 +172,7 @@ function pageNotice(
 export const queryIndicatorTool = tool('ilostat_query_indicator', {
   title: 'Query ILOSTAT observations',
   description:
-    "Fetch observations for up to 3 ILOSTAT datasets per call, filtered by reference area or area group, sex, breakdown codes (classif1, classif2), source, and period; datasets past the first 3 come back as remaining_dataset_ids for another call. Rows keep their source, observation status, decoded notes, and a basis — reported, modelled_estimate, or projection — and the response echoes every filter applied, including the best-source default. Codes are checked against ILOSTAT's dictionaries before the request is sent: ilostat_list_reference lists valid codes and ilostat_describe_indicator lists the codes a dataset actually uses. Rows come back limit at a time from offset, and next_offset continues the same request; on the first page, a result past the staging threshold is also staged in full as a df_<id> dataframe for SQL through ilostat_dataframe_describe and ilostat_dataframe_query when this deployment enables dataframes. A request with no filters at all is refused when the dataset exceeds the row ceiling; a filtered result past the ceiling is paged but not staged, and a page reaching past the ceiling is refused with guidance to narrow the request.",
+    "Fetch observations for up to 3 ILOSTAT datasets per call, filtered by reference area or area group, sex, breakdown codes (classif1, classif2), source, and period; datasets past the first 3 come back as remaining_dataset_ids for another call. Rows keep their source, observation status, decoded notes, and a basis — reported, modelled_estimate, or projection — and the response echoes every filter applied, including the best-source default. Codes are checked against ILOSTAT's dictionaries before the request is sent: ilostat_list_reference lists valid codes and ilostat_describe_indicator lists the codes a dataset actually uses. Rows come back limit at a time from offset, with next_offset while rows remain. Follow the notice near the row ceiling. On the first page, a result past the staging threshold is also staged in full as a df_<id> dataframe for SQL through ilostat_dataframe_describe and ilostat_dataframe_query when this deployment enables dataframes. A request with no filters at all is refused when the dataset exceeds the row ceiling; a filtered result past the ceiling is paged but not staged, and a page reaching past the ceiling is refused with guidance to narrow the request.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -219,27 +220,14 @@ export const queryIndicatorTool = tool('ilostat_query_indicator', {
     source_selection: blankAsUnset(z.enum(['best', 'all', 'secondary']).optional()).describe(
       'best (default): the preferred source per area and period; all: secondary sources too, each row flagged best_source; secondary: secondary sources only. Defaults to all when sources is set.',
     ),
-    limit: z
-      .number()
-      .min(1)
-      // Not .int(): it enforces the safe-integer maximum it advertises, and any larger count is applied as the cap.
-      .check((ctx) => {
-        if (!Number.isInteger(ctx.value)) {
-          ctx.issues.push({ code: 'invalid_type', expected: 'int', input: ctx.value });
-        }
-      })
-      .meta({ type: 'integer' })
-      .default(50)
-      .describe(
-        `Rows per page, at most ${count(PAGE_CAP)}; a larger value is applied as ${count(PAGE_CAP)} and the notice says so.`,
-      ),
+    limit: pageLimit('Rows', PAGE_CAP, 50),
     offset: z
       .number()
       .int()
       .min(0)
       .default(0)
       .describe(
-        "Rows to skip: 0 for the first page, else the previous page's next_offset, with the same other arguments. Each page re-reads the request upstream; under latest_only, combine pages only when their applied_filters.latest_mode matches.",
+        "Rows to skip: 0 for the first page, then use the previous page's next_offset with the same filters. Near the row ceiling, follow the notice to reduce limit or narrow the request. Each page reads from the start unless a complete result of up to 5,000 rows is cached. Under latest_only, combine pages only when their applied_filters.latest_mode matches.",
       ),
   }),
 
@@ -306,7 +294,7 @@ export const queryIndicatorTool = tool('ilostat_query_indicator', {
       .number()
       .optional()
       .describe(
-        'Offset of the next page, set when rows remain past this one; pass it as offset with the same other arguments.',
+        'Offset of the first remaining row. Pass it as offset unless the notice says to narrow the request. If the next page would cross the row ceiling, use the smaller limit in the notice.',
       ),
     legend: z
       .object({
@@ -362,7 +350,7 @@ export const queryIndicatorTool = tool('ilostat_query_indicator', {
       .describe(
         'A limit past the page cap applied as the cap, datasets left for another call, a latest_only fallback to the latest period per area and dataset, filters that could not narrow a dataset, a unit the catalog does not list, the requested areas that returned no rows and why, why nothing matched, where the full result is staged, which rows the page holds and how to reach the next, or why a first page whose result passes the staging threshold was not staged (dataframes off, staging failed, or the result passes the row ceiling).',
       ),
-    truncated: z.boolean().describe('True when rows remain past this page; next_offset continues.'),
+    truncated: z.boolean().describe('True when rows remain. See the notice for how to continue.'),
     shown: z.number().describe('Rows returned inline.'),
     cap: z.number().describe('The limit applied to this page.'),
   },
@@ -462,7 +450,7 @@ export const queryIndicatorTool = tool('ilostat_query_indicator', {
   ],
 
   async handler(input, ctx) {
-    const limit = Math.min(input.limit, PAGE_CAP);
+    const limit = applyLimit(ctx, 'ilostat_query_indicator', 'limit', input.limit, PAGE_CAP);
     const request: QueryRequest = {
       datasetIds: input.dataset_ids,
       latestOnly: input.latest_only,
@@ -539,14 +527,13 @@ export const queryIndicatorTool = tool('ilostat_query_indicator', {
       );
     }
 
+    const total = `${result.summary.complete ? '' : 'at least '}${result.row_count} ${result.row_count === 1 ? 'row' : 'rows'}`;
     const groups = Map.groupBy(result.rows, (row) =>
       [row.dataset_id, row.ref_area, row.sex, row.classif1, row.classif2, row.source]
         .filter((part) => part !== undefined)
         .join(' · '),
     );
-    lines.push(
-      `### Observations (${result.rows.length} of ${result.row_count} ${result.row_count === 1 ? 'row' : 'rows'} shown)`,
-    );
+    lines.push(`### Observations (${result.rows.length} of ${total} shown)`);
     for (const [key, rows] of groups) {
       lines.push(`#### ${inlineText(key)}`);
       for (const row of rows) {
@@ -587,7 +574,7 @@ export const queryIndicatorTool = tool('ilostat_query_indicator', {
     const { summary } = result;
     lines.push(
       '',
-      `**Summary:** ${result.row_count} ${result.row_count === 1 ? 'row' : 'rows'} · ${summary.ref_areas} ${summary.ref_areas === 1 ? 'area' : 'areas'}${summary.period_min ? ` · periods ${inlineText(`${summary.period_min}–${summary.period_max}`)}` : ''} · ${renderBasisCounts(summary.basis_counts)} · complete: ${summary.complete}`,
+      `**Summary:** ${total} · ${summary.ref_areas} ${summary.ref_areas === 1 ? 'area' : 'areas'}${summary.period_min ? ` · periods ${inlineText(`${summary.period_min}–${summary.period_max}`)}` : ''} · ${renderBasisCounts(summary.basis_counts)} · complete: ${summary.complete}`,
     );
     const withoutRows = summary.areas_without_rows;
     if (withoutRows) {

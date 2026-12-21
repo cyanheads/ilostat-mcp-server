@@ -8,6 +8,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { applyLimit, pageLimit } from '@/mcp-server/tools/count-input.js';
 import {
   areaCodeInput,
   blankAsUnset,
@@ -22,8 +23,6 @@ import { getIlostatServices } from '@/services/ilostat-services.js';
 
 /** Entries one page returns; a larger `limit` is applied as this. */
 const PAGE_CAP = 500;
-/** The largest `limit` accepted; past it the value is rejected, not applied. */
-const LIMIT_CEILING = 10_000;
 
 const EntrySchema = z
   .object({
@@ -134,17 +133,7 @@ export const listReferenceTool = tool('ilostat_list_reference', {
     classification_type: blankAsUnset(z.string().max(32).optional()).describe(
       'Topic classifications only: keep codes of this classification type, the code prefix (AGE, ECO, EDU, …).',
     ),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(LIMIT_CEILING, {
-        message: `limit must be at most 10,000; any value past the page cap (${PAGE_CAP}) is applied as that cap.`,
-      })
-      .default(50)
-      .describe(
-        `Entries per page, at most ${PAGE_CAP}; a larger value, up to 10,000, is applied as ${PAGE_CAP} and the notice says so.`,
-      ),
+    limit: pageLimit('Entries', PAGE_CAP, 50),
     cursor: blankAsUnset(z.string().max(256).optional()).describe(
       "Opaque continuation token: the previous page's next_cursor, passed unchanged.",
     ),
@@ -247,7 +236,7 @@ export const listReferenceTool = tool('ilostat_list_reference', {
       });
     }
 
-    const limit = Math.min(input.limit, PAGE_CAP);
+    const limit = applyLimit(ctx, 'ilostat_list_reference', 'limit', input.limit, PAGE_CAP);
     const clamp =
       limit < input.limit
         ? `limit ${input.limit} was applied as ${limit}, the per-call page cap.`

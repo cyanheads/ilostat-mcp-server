@@ -26,6 +26,7 @@
         "ILOSTAT_PREVIEW_CHARS": "${user_config.ILOSTAT_PREVIEW_CHARS}",
         "ILOSTAT_CACHE_TTL_SECONDS": "${user_config.ILOSTAT_CACHE_TTL_SECONDS}",
         "ILOSTAT_DATASET_TTL_SECONDS": "${user_config.ILOSTAT_DATASET_TTL_SECONDS}",
+        "ILOSTAT_CLAMP_LIMITS": "${user_config.ILOSTAT_CLAMP_LIMITS}",
         "ILOSTAT_DATAFRAME_DROP_ENABLED": "${user_config.ILOSTAT_DATAFRAME_DROP_ENABLED}"
       }
     }
@@ -77,6 +78,13 @@
       "required": false,
       "default": 86400,
       "min": 60
+    },
+    "ILOSTAT_CLAMP_LIMITS": {
+      "title": "Clamp page and SQL counts",
+      "description": "Apply oversized page and SQL counts at their caps with a notice. Set false to advertise the caps and reject larger counts.",
+      "type": "boolean",
+      "required": false,
+      "default": true
     },
     "ILOSTAT_DATAFRAME_DROP_ENABLED": {
       "title": "Enable dataframe drop",
