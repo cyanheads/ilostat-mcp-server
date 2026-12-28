@@ -22,10 +22,7 @@ const UnitSchema = z
     measure: z.string().describe('Unit code (PT percent, PS persons, LC local currency, …).'),
     measure_label: z.string().optional().describe('Unit label.'),
     type: z.string().describe('Unit type code (RT rate, NB number, …).'),
-    type_label: z
-      .string()
-      .optional()
-      .describe("Unit type label; absent when ILOSTAT's structure service could not be read."),
+    type_label: z.string().optional().describe('Unit type label, Rate for RT or Number for NB.'),
     multiplier: z
       .number()
       .describe('Power of ten values are expressed in: 0 units, 3 thousands, 6 millions.'),
@@ -143,7 +140,7 @@ export function datasetMeta({ dataset, cutoff, unit }: ResolvedDataset): Dataset
 /**
  * A unit for an inline slot, as every tool prints it:
  * `Percentage (PT) · type Rate (RT) · multiplier 0 (Units)`, each code alone
- * where its label is absent (`type RT` while the structure service is down).
+ * where its label is absent.
  */
 export function renderUnit(unit: Unit): string {
   const multiplier = `${unit.multiplier}${unit.multiplier_label ? ` (${unit.multiplier_label})` : ''}`;

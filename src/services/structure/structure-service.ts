@@ -1,140 +1,136 @@
 /**
- * @fileoverview Per-indicator SDMX structure, cached. Entries are keyed by
- * indicator and its ToC `last.update`, so a dataset update evicts its structure on
- * the next lookup; an LRU of 500 entries with a 24 h ceiling bounds the rest.
- * Concurrent lookups of one indicator share one fetch, which runs detached from any
- * single caller's cancellation. SDMX failures degrade to `unavailable` rather than
- * failing the caller. Definitive answers — a structure, or SDMX saying it has no
- * such dataflow — are cached for the full TTL; a failed lookup is remembered for
- * {@link FAILURE_TTL_MS}, so calls during an SDMX outage degrade at once instead of
- * each waiting out the lookup's retries. A shutdown is never remembered.
+ * @fileoverview Dataset-specific dictionaries, shared across describe, query and compare.
+ * Cache each list independently so an unavailable area list never hides a usable default.
  * @module services/structure/structure-service
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
+import { serializationError } from '@cyanheads/mcp-ts-core/errors';
 import { logger, requestContextService, withExtra } from '@cyanheads/mcp-ts-core/utils';
-import type { SdmxClient } from '@/services/sdmx/sdmx-client.js';
-import type { UpstreamScope } from '@/services/upstream/upstream-http.js';
+import type { Dataset } from '@/services/catalog/types.js';
+import type { DatasetSlot, RplumberClient } from '@/services/rplumber/rplumber-client.js';
 import { waitFor } from '@/services/wait.js';
-import { type IndicatorStructure, parseStructure } from './sdmx-structure.js';
 
-export interface StructureLookup {
-  /** `unavailable` when SDMX has no dataflow for the indicator or could not be reached. */
-  status: 'complete' | 'unavailable';
-  structure?: IndicatorStructure;
-}
+/** Only successfully loaded slots are present. Codes retain the dataset dictionary's order. */
+export type DatasetLists = Partial<Record<DatasetSlot, ReadonlySet<string>>>;
+type Revision = Pick<Dataset, 'id' | 'lastUpdate'>;
+type Codes = ReadonlySet<string> | undefined;
 
-export interface StructureServiceOptions {
+interface StructureServiceOptions {
   maxEntries?: number;
   now?: () => Date;
-  sdmx: SdmxClient;
+  rplumber: RplumberClient;
   ttlMs?: number;
 }
 
-interface CacheEntry {
-  expiresAt: number;
-  lastUpdate: string;
-  value: StructureLookup;
-}
-
-interface FetchOutcome {
-  /** Whether SDMX answered; a failed lookup is remembered only for {@link FAILURE_TTL_MS}. */
-  definitive: boolean;
-  value: StructureLookup;
-}
-
-/** How long a definitive answer is cached, unless `ttlMs` overrides it. */
 const SUCCESS_TTL_MS = 24 * 60 * 60 * 1000;
-/** How long a failed lookup is remembered: short, so a recovered SDMX is picked up within a minute. */
 const FAILURE_TTL_MS = 60_000;
+// One pacer queue window, including retries. Leave room for compare's data read.
+const METADATA_TIMEOUT_MS = 15_000;
 
-const UNAVAILABLE: StructureLookup = { status: 'unavailable' };
-
+/** One shared fetch per dataset revision and slot. A caller can stop waiting independently. */
 export class StructureService {
-  private readonly cache = new Map<string, CacheEntry>();
-  private readonly inFlight = new Map<string, Promise<FetchOutcome>>();
+  private readonly cache = new Map<string, { expiresAt: number; value: Codes }>();
+  private readonly inFlight = new Map<string, Promise<Codes>>();
   private readonly lifetime = new AbortController();
   private readonly maxEntries: number;
   private readonly now: () => Date;
   private readonly ttlMs: number;
+  private readonly rplumber: RplumberClient;
 
-  constructor(private readonly options: StructureServiceOptions) {
+  constructor(options: StructureServiceOptions) {
     this.maxEntries = options.maxEntries ?? 500;
     this.now = options.now ?? (() => new Date());
     this.ttlMs = options.ttlMs ?? SUCCESS_TTL_MS;
+    this.rplumber = options.rplumber;
   }
 
-  /** Cancels in-flight fetches. */
+  /** Cancels all shared requests on server shutdown. */
   dispose(): void {
     this.lifetime.abort();
   }
 
-  /** The structure of `indicator` as of its ToC `lastUpdate`. */
-  async lookup(indicator: string, lastUpdate: string, ctx: Context): Promise<StructureLookup> {
-    const cached = this.cache.get(indicator);
-    if (cached && cached.lastUpdate === lastUpdate && this.now().getTime() < cached.expiresAt) {
-      this.cache.delete(indicator);
-      this.cache.set(indicator, cached);
-      return cached.value;
-    }
-
-    const flightKey = `${indicator}|${lastUpdate}`;
-    let flight = this.inFlight.get(flightKey);
-    if (!flight) {
-      // A shutdown rejects here and is never stored; the caller's cancellation never reaches the fetch.
-      flight = this.fetch(indicator).then((outcome) => {
-        this.store(
-          indicator,
-          lastUpdate,
-          outcome.value,
-          outcome.definitive ? this.ttlMs : FAILURE_TTL_MS,
-        );
-        return outcome;
-      });
-      this.inFlight.set(flightKey, flight);
-      flight.finally(() => this.inFlight.delete(flightKey)).catch(() => undefined);
-    }
-    return (await waitFor(flight, { signal: ctx.signal })).value;
+  /** A depleted call budget leaves unfinished slots unknown. Caller cancellation still rejects. */
+  async lookup(
+    dataset: Revision,
+    slots: readonly DatasetSlot[],
+    ctx: Pick<Context, 'signal'>,
+    deadline?: AbortSignal,
+  ): Promise<DatasetLists> {
+    ctx.signal.throwIfAborted();
+    this.lifetime.signal.throwIfAborted();
+    const lists: DatasetLists = {};
+    if (!slots.length || deadline?.aborted) return lists;
+    const signal = deadline ? AbortSignal.any([ctx.signal, deadline]) : ctx.signal;
+    await Promise.all(
+      [...new Set(slots)].map(async (slot) => {
+        const key = `${dataset.id}|${dataset.lastUpdate}|${slot}`;
+        const cached = this.cache.get(key);
+        if (cached && this.now().getTime() < cached.expiresAt) {
+          this.cache.delete(key);
+          this.cache.set(key, cached);
+          if (cached.value) lists[slot] = cached.value;
+          return;
+        }
+        let flight = this.inFlight.get(key);
+        if (!flight) {
+          flight = this.fetch(key, dataset.id, slot).finally(() => this.inFlight.delete(key));
+          this.inFlight.set(key, flight);
+        }
+        try {
+          const codes = await waitFor(flight, { signal });
+          if (codes) lists[slot] = codes;
+        } catch (error) {
+          ctx.signal.throwIfAborted();
+          if (!deadline?.aborted) throw error;
+        }
+      }),
+    );
+    ctx.signal.throwIfAborted();
+    this.lifetime.signal.throwIfAborted();
+    return lists;
   }
 
-  private store(
-    indicator: string,
-    lastUpdate: string,
-    value: StructureLookup,
-    ttlMs: number,
-  ): void {
-    this.cache.delete(indicator);
-    this.cache.set(indicator, { lastUpdate, expiresAt: this.now().getTime() + ttlMs, value });
+  private async fetch(key: string, id: string, slot: DatasetSlot): Promise<Codes> {
+    const budget = new AbortController();
+    const timer = setTimeout(
+      () => budget.abort(new DOMException('Metadata deadline exceeded', 'TimeoutError')),
+      METADATA_TIMEOUT_MS,
+    );
+    const scope = {
+      ...requestContextService.createRequestContext({ operation: 'ilostat-dataset-metadata' }),
+      signal: AbortSignal.any([this.lifetime.signal, budget.signal]),
+    };
+    let value: Codes;
+    let ttl = this.ttlMs;
+    try {
+      const codes = await this.rplumber.getDatasetCodes(id, slot, scope);
+      // A 404 definitively lacks a dictionary. A 200 [] for a required slot conflicts with the catalog.
+      if (codes?.length === 0)
+        throw serializationError('Empty dictionary for an applicable dataset slot.');
+      if (codes) value = new Set(codes);
+    } catch (error) {
+      this.lifetime.signal.throwIfAborted();
+      ttl = FAILURE_TTL_MS;
+      logger.warning(
+        'ILOSTAT dataset metadata unavailable.',
+        withExtra(scope, {
+          id,
+          slot,
+          error: error instanceof Error ? error.name : String(error),
+        }),
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+    this.lifetime.signal.throwIfAborted();
+    this.cache.delete(key);
+    this.cache.set(key, { value, expiresAt: this.now().getTime() + ttl });
     while (this.cache.size > this.maxEntries) {
       const oldest = this.cache.keys().next().value;
       if (oldest === undefined) break;
       this.cache.delete(oldest);
     }
-  }
-
-  private async fetch(indicator: string): Promise<FetchOutcome> {
-    const scope: UpstreamScope = {
-      ...requestContextService.createRequestContext({ operation: 'ilostat-structure-lookup' }),
-      signal: this.lifetime.signal,
-    };
-    try {
-      const document = await this.options.sdmx.getDataflowStructure(indicator, scope);
-      if (document === undefined) return { value: UNAVAILABLE, definitive: true };
-      return {
-        value: { status: 'complete', structure: parseStructure(document) },
-        definitive: true,
-      };
-    } catch (error) {
-      // A shutdown abort reaches the waiting callers; any other failure degrades the lookup.
-      if (this.lifetime.signal.aborted) throw error;
-      logger.warning(
-        'ILOSTAT SDMX structure lookup failed; the tools fall back to catalog metadata.',
-        withExtra(scope, {
-          indicator,
-          error: error instanceof Error ? error.message : String(error),
-        }),
-      );
-      return { value: UNAVAILABLE, definitive: false };
-    }
+    return value;
   }
 }

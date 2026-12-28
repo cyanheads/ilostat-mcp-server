@@ -1,8 +1,7 @@
 /**
  * @fileoverview Tests for the ILOSTAT service wiring: the accessor refuses before
- * `initIlostatServices()` and after disposal, injected clients and clock reach the
- * services built around them, the default clients identify themselves with the
- * server's User-Agent, and disposal releases both pacers.
+ * `initIlostatServices()` and after disposal, the injected client and clock reach the
+ * services built around them, and disposal releases the shared pacer.
  * @module tests/services/ilostat-services.test
  */
 
@@ -18,7 +17,6 @@ import {
   initIlostatServices,
 } from '@/services/ilostat-services.js';
 import { RplumberClient } from '@/services/rplumber/rplumber-client.js';
-import { SdmxClient } from '@/services/sdmx/sdmx-client.js';
 import {
   callUrls,
   catalogRoutes,
@@ -27,7 +25,7 @@ import {
   isStructureRequest,
   loadCatalogFixture,
   rplumberBody,
-  sdmxFixtureRoutes,
+  structureFixtureRoutes,
 } from '../helpers/ilostat-upstream.js';
 import { guardNetwork } from '../helpers/network-guard.js';
 
@@ -54,21 +52,23 @@ describe('ILOSTAT service wiring', () => {
     expect(() => disposeIlostatServices()).not.toThrow();
   });
 
-  it('hands out the injected clients and builds the structure service on the injected SDMX client', async () => {
-    const http = createFetchMock([...catalogRoutes(loadCatalogFixture()), ...sdmxFixtureRoutes()]);
+  it('shares the injected data client with the structure service', async () => {
+    const http = createFetchMock([
+      ...catalogRoutes(loadCatalogFixture()),
+      ...structureFixtureRoutes(),
+    ]);
     const rplumber = new RplumberClient(clientOptions(http.fetch));
-    const sdmx = new SdmxClient(clientOptions(http.fetch));
     const catalog = new CatalogService({ rplumber, refreshIntervalMs: 0 });
-    const services = initIlostatServices({ rplumber, sdmx, catalog });
+    const services = initIlostatServices({ rplumber, catalog });
     expect(getIlostatServices()).toBe(services);
-    expect(services).toMatchObject({ rplumber, sdmx, catalog });
+    expect(services).toMatchObject({ rplumber, catalog });
 
     const lookup = await services.structure.lookup(
-      'UNE_DEAP_SEX_AGE_RT',
-      '2026-09-24T07:11:06',
+      { id: 'UNE_DEAP_SEX_AGE_RT_A', lastUpdate: '2026-09-24T07:11:06' },
+      ['sex'],
       createMockContext(),
     );
-    expect(lookup.status).toBe('complete');
+    expect(lookup.sex?.has('SEX_T')).toBe(true);
     expect(callUrls(http, (request) => isStructureRequest(request))).toHaveLength(1);
   });
 
@@ -76,7 +76,6 @@ describe('ILOSTAT service wiring', () => {
     const http = createFetchMock(catalogRoutes(loadCatalogFixture()));
     const services = initIlostatServices({
       rplumber: new RplumberClient(clientOptions(http.fetch)),
-      sdmx: new SdmxClient(clientOptions(http.fetch)),
       now: () => new Date('2030-01-02T03:04:05Z'),
       refreshIntervalMs: 0,
     });
@@ -111,11 +110,13 @@ describe('ILOSTAT service wiring', () => {
     expect(headers?.get('accept-language')).toBe('en');
   });
 
-  it('disposal releases both pacers', async () => {
-    const http = createFetchMock([...catalogRoutes(loadCatalogFixture()), ...sdmxFixtureRoutes()]);
+  it('disposal releases the shared pacer', async () => {
+    const http = createFetchMock([
+      ...catalogRoutes(loadCatalogFixture()),
+      ...structureFixtureRoutes(),
+    ]);
     const services = initIlostatServices({
       rplumber: new RplumberClient(clientOptions(http.fetch)),
-      sdmx: new SdmxClient(clientOptions(http.fetch)),
       refreshIntervalMs: 0,
     });
     disposeIlostatServices();
@@ -124,7 +125,7 @@ describe('ILOSTAT service wiring', () => {
       code: JsonRpcErrorCode.RequestCancelled,
     });
     await expect(
-      services.sdmx.getDataflowStructure('UNE_DEAP_SEX_AGE_RT', scope),
+      services.rplumber.getDatasetCodes('UNE_DEAP_SEX_AGE_RT_A', 'ref_area', scope),
     ).rejects.toMatchObject({
       code: JsonRpcErrorCode.RequestCancelled,
     });

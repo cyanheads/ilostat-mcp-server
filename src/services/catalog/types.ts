@@ -1,11 +1,12 @@
 /**
  * @fileoverview Domain types for the in-memory ILOSTAT catalog snapshot: datasets
  * and indicators from the indicator table of contents, reference areas and area
- * groups from the reference-area table of contents, and the decoded dictionaries.
+ * groups from the reference-area table of contents and region lists, and the decoded dictionaries.
  * @module services/catalog/types
  */
 
 import type { Edition } from '@/services/basis/basis.js';
+import type { buildSearchFallback } from './search-fallback.js';
 
 export interface CodeLabel {
   code: string;
@@ -46,7 +47,7 @@ export interface Dataset {
   subject: CodeLabel;
   /**
    * From the row's unit columns, with their labels; the type is the indicator
-   * code's last segment and has no label here. Absent when the row lists no
+   * code's last segment. Absent when the row lists no
    * measure or no whole-number multiplier.
    */
   unit?: UnitInfo;
@@ -78,7 +79,7 @@ export interface Indicator {
   edition?: Edition;
   hasAggregates: boolean;
   label: string;
-  /** Latest `lastUpdate` across the datasets — the structure cache key. */
+  /** Latest `lastUpdate` across the datasets. */
   lastUpdate: string;
   measure: CodeLabel;
   search: SearchWords;
@@ -92,6 +93,7 @@ export const AREA_GROUP_TYPES = [
   'subregion_broad',
   'subregion_detailed',
   'income_group',
+  'bloc',
 ] as const;
 
 export type AreaGroupType = (typeof AREA_GROUP_TYPES)[number];
@@ -106,12 +108,14 @@ export interface RefArea {
   incomeGroup?: CodeLabel;
   kind: 'country' | 'aggregate';
   label: string;
+  /** Update across all datasets for the area, keyed by frequency. */
+  lastUpdates: Map<string, string>;
   region?: CodeLabel;
   subregionBroad?: CodeLabel;
   subregionDetailed?: CodeLabel;
 }
 
-/** X01 (every country), a region, a subregion, or an income group `area_group` accepts, keyed by its X code. */
+/** X01 (every country), a region, a subregion, an income group or a bloc keyed by its X code. */
 export interface AreaGroup {
   code: string;
   label: string;
@@ -162,6 +166,8 @@ export interface CatalogSnapshot {
   notes: Map<string, NoteCode>;
   obsStatus: Map<string, CodeLabel>;
   refAreas: Map<string, RefArea>;
+  /** Separate from the indicator vocabulary so category and area words never preempt a stem. */
+  searchFallback: ReturnType<typeof buildSearchFallback>;
   /** The {@link searchVocabulary} words a stemmed search term matches, keyed by the term's stem: the words sharing that stem, plus the word equal to it; each list sorted. */
   searchStems: Map<string, string[]>;
   /** Every distinct word an indicator is searched on, sorted; decides when a search term falls back to its stem. */

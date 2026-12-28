@@ -6,6 +6,7 @@
  * @module services/catalog/reference
  */
 
+import { BLOC_CODES } from './blocs.js';
 import { normalizeAreaCode, normalizeCode } from './codes.js';
 import { pageOf } from './paging.js';
 import { inlineText, matchesAllTerms, wordsOf } from './text.js';
@@ -53,6 +54,7 @@ export interface ReferenceEntry {
   ref_area?: string;
   slot?: 'classif1' | 'classif2' | 'both';
   source_type?: string;
+  updates?: { frequency: string; last_update: string }[];
 }
 
 /**
@@ -91,6 +93,14 @@ function entriesFor(
         label: area.label,
         kind: area.kind,
         frequencies: area.frequencies,
+        ...(area.lastUpdates.size
+          ? {
+              updates: area.frequencies.flatMap((frequency) => {
+                const lastUpdate = area.lastUpdates.get(frequency);
+                return lastUpdate ? [{ frequency, last_update: lastUpdate }] : [];
+              }),
+            }
+          : {}),
         ...(area.dataStart === undefined ? {} : { data_start: area.dataStart }),
         ...(area.dataEnd === undefined ? {} : { data_end: area.dataEnd }),
         ...(area.datasetCount === undefined ? {} : { dataset_count: area.datasetCount }),
@@ -175,6 +185,10 @@ const AREA_TOPICS: ReadonlySet<ReferenceTopic> = new Set(['ref_areas', 'area_gro
  */
 export function listReference(snapshot: CatalogSnapshot, params: ReferenceParams): ReferenceResult {
   let entries = entriesFor(snapshot, params.topic, Boolean(params.codes?.length));
+  const unavailableBlocs =
+    params.topic === 'area_groups'
+      ? [...BLOC_CODES].filter((code) => !snapshot.areaGroups.has(code))
+      : [];
   let notFound: string[] | undefined;
   let emptiedBy: string | undefined;
   const narrow = (keep: (entry: ReferenceEntry) => boolean, notice?: string) => {
@@ -200,7 +214,7 @@ export function listReference(snapshot: CatalogSnapshot, params: ReferenceParams
       AREA_TOPICS.has(params.topic) ? normalizeAreaCode : normalizeCode,
     );
     const present = new Set(entries.map((entry) => entry.code.toUpperCase()));
-    notFound = wanted.filter((code) => !present.has(code));
+    notFound = wanted.filter((code) => !present.has(code) && !unavailableBlocs.includes(code));
     const wantedSet = new Set(wanted);
     narrow((entry) => wantedSet.has(entry.code.toUpperCase()));
   }
@@ -208,12 +222,15 @@ export function listReference(snapshot: CatalogSnapshot, params: ReferenceParams
   if (params.filter && terms.length > 0) {
     narrow(
       (entry) => matchesAllTerms(terms, wordsOf(entry.code, entry.label)),
-      `No ${params.topic} entry matched "${inlineText(params.filter)}". Every filter term must appear in the code or label; try one distinctive word, or omit filter to page the full list.`,
+      `No ${unavailableBlocs.length ? 'available ' : ''}${params.topic} entry matched "${inlineText(params.filter)}". Every filter term must appear in the code or label; try one distinctive word, or omit filter to page the full list.`,
     );
   }
 
   const page = pageOf(entries, params.offset, params.limit);
   const notices = [
+    unavailableBlocs.length
+      ? `Bloc membership is unavailable for ${unavailableBlocs.join(', ')}. These groups are omitted. Retry after the next catalog refresh.`
+      : undefined,
     params.filter && terms.length === 0
       ? 'filter held no searchable word (letters or digits), so it was not applied.'
       : undefined,

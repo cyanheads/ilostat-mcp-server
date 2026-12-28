@@ -17,7 +17,7 @@ import type { RawObservation } from '@/services/rplumber/types.js';
 export interface ResolvedDataset {
   cutoff: ProjectionCutoff;
   dataset: Dataset;
-  /** The catalog's unit, labelled from the SDMX structure when it loaded; absent when the catalog lists none. */
+  /** The catalog's unit, absent when the catalog lists none. */
   unit?: UnitInfo;
 }
 

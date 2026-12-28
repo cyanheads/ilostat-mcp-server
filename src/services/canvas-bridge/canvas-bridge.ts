@@ -16,7 +16,7 @@
  * the row budget is never kept.
  * SQL runs through the framework gate with system
  * catalogs denied; its rejections are rebuilt with the calling tool's contract
- * recovery (a refusal naming `current_schema` keeps the gate's own), and a canvas
+ * recovery (the binder and `current_schema` keep specific hints), and a canvas
  * whose DuckDB engine cannot load fails `canvas_unavailable`.
  * Engine and filesystem error text reaches the caller, in an error or a
  * `ctx.log` warning, only with its quoted paths redacted.
@@ -176,7 +176,7 @@ const UNLISTED_MISSING_TABLE_HINT =
 const DECLARED_CANVAS_REASONS = new Set([
   'system_catalog_access',
   'missing_table',
-  'invalid_sql',
+  'query_out_of_memory',
   'sql_execution_error',
   'register_as_clash',
   'non_select_statement',
@@ -501,6 +501,24 @@ export class CanvasBridge {
       throw this.rewrap(ctx, error);
     }
     const { tableName } = result;
+    /**
+     * DuckDB suffixes repeated names before building row objects. A literal
+     * alias can already own that suffix. Once two columns share a key the
+     * missing value cannot be recovered from the preview.
+     */
+    const first = result.rows[0];
+    if (
+      new Set(result.columns).size !== result.columns.length ||
+      (first && result.columns.some((column) => !Object.hasOwn(first, column)))
+    ) {
+      if (tableName) await instance.drop(tableName).catch(rethrowWithoutPaths);
+      throw validationError('The result cannot represent every column as a distinct row key.', {
+        reason: 'invalid_sql',
+        recovery: {
+          hint: 'Give the projected columns distinct aliases such as value_a and value_b. Avoid __proto__ as an alias.',
+        },
+      });
+    }
     if (!registerAs || !tableName) return { result, evicted: [] };
     if (result.rowCount > STAGING_ROW_BUDGET) {
       await instance.drop(tableName).catch(rethrowWithoutPaths);
@@ -611,7 +629,8 @@ export class CanvasBridge {
    * SUMMARIZE, …, as well as SELECT, WITH, or FROM); a missing `df_` table is
    * rebuilt naming it in the minted form. A `denied_function` refusal naming
    * `current_schema` keeps the gate's recovery, which says to qualify a staged
-   * column of that name; every other declared reason takes the tool's. Any
+   * column of that name. Leave `invalid_sql` to the framework boundary, which
+   * distinguishes a specific binder hint from the default the tool overrides. Any
    * other rejection leaves with the paths in its message redacted: an engine
    * I/O failure names a spill file under `CANVAS_TEMP_PATH`.
    */
@@ -746,23 +765,17 @@ export async function routeRows<T extends Record<string, unknown>>(
     if (!bridge) return await unstaged('canvas_off');
     if (offset > 0) return await unstaged();
 
-    let instance: CanvasInstance;
-    try {
-      await bridge.sweepExpired(ctx);
-      instance = await bridge.acquire(ctx);
-    } catch (error) {
-      if (ctx.signal.aborted) throw error;
-      ctx.log.warning('Dataframe canvas unavailable; returning the page inline only', {
-        error: logText(error),
-      });
-      return await unstaged('canvas_failed');
-    }
-
     const tableName = bridge.mintTableName();
     let spilled: SpilloverResult<T>;
+    let acquired = false;
     try {
       spilled = await spillover({
-        canvas: instance,
+        canvas: async () => {
+          await bridge.sweepExpired(ctx);
+          const canvas = await bridge.acquire(ctx);
+          acquired = true;
+          return canvas;
+        },
         // No return(): spillover() closes what it reads, and a failed staging still reads its page from this source.
         source: { [Symbol.asyncIterator]: () => ({ next: () => tapped.next() }) },
         previewChars: options.previewChars,
@@ -773,19 +786,27 @@ export async function routeRows<T extends Record<string, unknown>>(
       });
     } catch (error) {
       if (sourceFailed || ctx.signal.aborted) throw error;
-      ctx.log.warning('Staging the full result failed; returning the page inline only', {
-        error: logText(error),
-      });
+      ctx.log.warning(
+        acquired
+          ? 'Staging the full result failed; returning the page inline only'
+          : 'Dataframe canvas unavailable; returning the page inline only',
+        { error: logText(error) },
+      );
       return await unstaged('canvas_failed');
     }
 
+    if (!spilled.spilled && spilled.truncated) {
+      ctx.signal.throwIfAborted();
+      return await unstaged('canvas_failed');
+    }
     if (tap.read > maxRows) {
-      if (spilled.spilled) await instance.drop(tableName).catch(() => false);
+      if (spilled.spilled) await spilled.canvas.drop(tableName).catch(() => false);
       return offset + limit > maxRows
         ? { kind: 'too_large' }
         : { kind: 'page', ...tap.page(), cause: 'past_ceiling' };
     }
     if (!spilled.spilled) return { kind: 'page', ...tap.page() };
+    const instance = spilled.canvas;
     try {
       const { evicted, meta } = await bridge.admitTable(
         ctx,

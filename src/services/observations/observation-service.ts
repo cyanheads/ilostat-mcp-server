@@ -8,7 +8,7 @@
  * summaries, the response cache, and routing: one page of rows inline, a large
  * first page's whole result staged onto the canvas. Each page re-reads the
  * request from the start, and the upstream stream is always aborted once reading
- * stops, so a refusal or an early stop costs one bounded transfer.
+ * stops, so later groups never open after an early stop.
  * @module services/observations/observation-service
  */
 
@@ -32,9 +32,10 @@ import {
 import type { AreaGroup, CatalogSnapshot, Dataset, Indicator } from '@/services/catalog/types.js';
 import type { BestSource, RplumberClient } from '@/services/rplumber/rplumber-client.js';
 import type { RawObservation } from '@/services/rplumber/types.js';
-import { type IndicatorStructure, labelUnit } from '@/services/structure/sdmx-structure.js';
-import type { StructureLookup, StructureService } from '@/services/structure/structure-service.js';
+import { defaultClassification } from '@/services/structure/dataset-totals.js';
+import type { DatasetLists, StructureService } from '@/services/structure/structure-service.js';
 import {
+  applyCoverage,
   type Candidate,
   COMPARISON_COLUMNS,
   type CompareMode,
@@ -81,6 +82,29 @@ type BreakdownField = (typeof BREAKDOWN_FIELDS)[number];
 /** The validated sex and breakdown codes of a request. */
 type BreakdownCodes = Pick<ValidCodes, BreakdownField>;
 
+/**
+ * rplumber rejects the entire request if any dataset lacks a filtered slot.
+ * Compare the slots actually sent, not their classification types. Only
+ * adjacent datasets may share a stream without changing page order.
+ */
+function filterRuns(datasets: readonly Dataset[], codes: BreakdownCodes) {
+  const runs: { datasets: Dataset[]; filters: Partial<BreakdownCodes> }[] = [];
+  for (const dataset of datasets) {
+    const has = breakdownsOf(dataset.classification);
+    const filters: Partial<BreakdownCodes> = {};
+    for (const field of BREAKDOWN_FIELDS) {
+      if (has[field] && codes[field].length) filters[field] = codes[field];
+    }
+    const previous = runs.at(-1);
+    if (previous && BREAKDOWN_FIELDS.every((field) => previous.filters[field] === filters[field])) {
+      previous.datasets.push(dataset);
+    } else {
+      runs.push({ datasets: [dataset], filters });
+    }
+  }
+  return runs;
+}
+
 /** `ilostat_query_indicator` inputs after schema validation; codes not yet normalized. */
 export interface QueryRequest {
   areaGroup?: string;
@@ -108,7 +132,7 @@ export interface AreaGroupEcho {
   member_count: number;
 }
 
-/** Every parameter a query sent upstream, defaults included. */
+/** Normalized query filters. Notices name the datasets that omit a filter. */
 export interface QueryAppliedFilters {
   area_group?: AreaGroupEcho;
   best_source: BestSource;
@@ -136,6 +160,7 @@ export type QueryFailReason =
   | 'unknown_dataset'
   | 'unknown_code'
   | 'unknown_area_group'
+  | 'bloc_membership_unavailable'
   | 'aggregates_unavailable'
   | 'invalid_period'
   | 'request_too_broad'
@@ -192,6 +217,7 @@ export type CompareFailReason =
   | 'unknown_dataset'
   | 'unknown_code'
   | 'unknown_area_group'
+  | 'bloc_membership_unavailable'
   | 'aggregates_unavailable'
   | 'invalid_slice'
   | 'invalid_period'
@@ -264,10 +290,10 @@ export interface ObservationServiceOptions {
   structure: StructureService;
 }
 
-/** A requested dataset resolved for decoding, with the structure lookup it was resolved from. */
+/** Metadata requested only for explaining an empty result or missing areas. */
 interface LookedUpDataset {
-  lookup: StructureLookup;
-  resolved: ResolvedDataset;
+  dataset: Dataset;
+  lists: DatasetLists;
 }
 
 /** An upstream row source and the switch that ends its transfer. */
@@ -345,7 +371,11 @@ class CallDeadline {
     return { ...ctx, signal: AbortSignal.any([ctx.signal, this.controller.signal, ...extra]) };
   }
 
-  clear(): void {
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  [Symbol.dispose](): void {
     clearTimeout(this.timer);
   }
 }
@@ -358,23 +388,17 @@ const isTimeoutOrUnavailable = (error: unknown): boolean =>
   (error.code === JsonRpcErrorCode.Timeout || error.code === JsonRpcErrorCode.ServiceUnavailable);
 
 /**
- * Rows a `latest_only` request's full history holds, estimated from the ToC:
+ * Rows in the histories without breakdown filters, estimated from the ToC:
  * `n.records` (`n.records.all` beyond the best source) per dataset, scaled by the
- * share of its areas requested and of its years the window keeps. `undefined`
- * when a sex, breakdown, or source filter is set: the ToC cannot size those, so
- * the per-series read itself decides.
+ * share of its areas requested and of its years the window keeps. The ToC
+ * cannot size filtered slices, so the per-series read itself bounds those.
  */
 function fullHistoryEstimate(
   datasets: readonly Dataset[],
   request: QueryRequest,
-  codes: ValidCodes,
   areas: readonly string[],
   bestSource: BestSource,
-): number | undefined {
-  const sized = [codes.sex, codes.classif1, codes.classif2, codes.sources].every(
-    (list) => list.length === 0,
-  );
-  if (!sized) return;
+): number {
   return datasets.reduce((sum, dataset) => {
     const rows = bestSource === 'yes' ? dataset.nRecords : dataset.nRecordsAll;
     const areaShare = areas.length > 0 ? Math.min(1, areas.length / dataset.nRefArea) : 1;
@@ -399,12 +423,12 @@ export class ObservationService {
   /**
    * Validates and runs one observation query, returning one page of its rows
    * inline and staging a large first page's result onto the canvas unless it
-   * passes `ILOSTAT_MAX_ROWS`. The request is read from the start in one upstream
-   * request. Read ahead for the cache up to 5,001 rows, stopping at the first
+   * passes `ILOSTAT_MAX_ROWS`. Read the consecutive filter groups as one stream.
+   * Read ahead for the cache up to 5,001 rows, stopping at the first
    * row past the ceiling even if the preview has room. If the result exceeds
    * the ceiling, a page crossing it fails with `result_too_large`.
    * Every dataset ID is validated; the first {@link DATASETS_PER_CALL} distinct
-   * datasets are queried in one request and the rest are returned unfetched.
+   * datasets are queried and the rest are returned unfetched.
    * Raises the calling tool's declared reasons through `ctx.fail`.
    */
   async query(
@@ -436,25 +460,24 @@ export class ObservationService {
     const sourceSelection = request.sourceSelection ?? (codes.sources.length > 0 ? 'all' : 'best');
     const bestSource = BEST_SOURCE[sourceSelection];
     const areas = [...new Set([...codes.refAreas, ...(group?.members ?? [])])];
-    const unfiltered =
+    const runs = filterRuns(datasets, codes);
+    const unsliced = runs.flatMap((run) => (Object.keys(run.filters).length ? [] : run.datasets));
+    if (
       areas.length === 0 &&
-      codes.sex.length === 0 &&
-      codes.classif1.length === 0 &&
-      codes.classif2.length === 0 &&
       codes.sources.length === 0 &&
       !request.time &&
       !request.timeFrom &&
       !request.timeTo &&
-      !request.latestOnly;
-    if (unfiltered) {
-      const estimate = datasets.reduce(
+      !request.latestOnly
+    ) {
+      const estimate = unsliced.reduce(
         (sum, dataset) => sum + (bestSource === 'yes' ? dataset.nRecords : dataset.nRecordsAll),
         0,
       );
       if (estimate > this.options.maxRows) {
         throw ctx.fail(
           'request_too_broad',
-          `An unfiltered download of ${datasets.map((d) => d.id).join(', ')} holds ${estimate.toLocaleString('en-US')} rows, over the ${this.options.maxRows.toLocaleString('en-US')}-row ceiling.`,
+          `An unfiltered download of ${unsliced.map((d) => d.id).join(', ')} holds ${estimate.toLocaleString('en-US')} rows, over the ${this.options.maxRows.toLocaleString('en-US')}-row ceiling.`,
           {
             estimatedRows: estimate,
             maxRows: this.options.maxRows,
@@ -481,21 +504,23 @@ export class ObservationService {
       best_source: bestSource,
     };
 
-    /** The request URL; `latestYear` sends upstream's latest-period-per-area filter. */
-    const urlFor = (latestYear: boolean) =>
-      this.options.rplumber.indicatorDataUrl({
-        datasetIds: appliedFilters.dataset_ids,
-        refAreas: areas,
-        sex: codes.sex,
-        classif1: codes.classif1,
-        classif2: codes.classif2,
-        sources: codes.sources,
-        ...(request.time ? { time: [request.time] } : {}),
-        ...(request.timeFrom ? { timeFrom: Number(request.timeFrom) } : {}),
-        ...(request.timeTo ? { timeTo: Number(request.timeTo) } : {}),
-        latestOnly: latestYear,
-        bestSource,
-      });
+    const urlsFor = (latestYear: boolean) =>
+      runs.map((run) =>
+        this.options.rplumber.indicatorDataUrl({
+          datasetIds: run.datasets.map((dataset) => dataset.id),
+          refAreas: areas,
+          ...run.filters,
+          sources: codes.sources,
+          ...(request.time ? { time: [request.time] } : {}),
+          ...(request.timeFrom ? { timeFrom: Number(request.timeFrom) } : {}),
+          ...(request.timeTo ? { timeTo: Number(request.timeTo) } : {}),
+          latestOnly: latestYear,
+          bestSource,
+        }),
+      );
+    const history = urlsFor(false);
+    // Only the same ordered set of streams shares a fallback decision.
+    const historyKey = history.join('\n');
     /**
      * latest_only reduces the full history per series, unless the ToC already sizes
      * that history past the ceiling, or a read of it fell back within the cache TTL:
@@ -503,120 +528,134 @@ export class ObservationService {
      */
     let latestYear =
       request.latestOnly &&
-      ((fullHistoryEstimate(datasets, request, codes, areas, bestSource) ?? 0) >
-        this.options.maxRows ||
-        this.options.cache.fellBack(urlFor(false)));
+      ((codes.sources.length === 0 &&
+        fullHistoryEstimate(unsliced, request, areas, bestSource) > this.options.maxRows) ||
+        this.options.cache.fellBack(historyKey));
 
-    const resolving = this.resolveDatasets(snapshot, datasets, ctx);
-    // Awaited once the rows open, so a rows failure reports first; handled now so an earlier lookup rejection never goes unhandled.
-    resolving.catch(() => undefined);
-    const deadline = request.latestOnly
-      ? new CallDeadline(this.latestDeadlineMs, 'latest_only', LATEST_TIMEOUT_HINT)
-      : undefined;
-    const sources: RowSource[] = [];
-    try {
-      let rows: AsyncIterable<RawObservation> | Iterable<RawObservation> | undefined;
-      if (deadline && !latestYear) {
-        const fullHistory = urlFor(false);
-        rows = await this.latestPerSeries(fullHistory, ctx, deadline, sources);
-        latestYear = rows === undefined;
-        if (latestYear) this.options.cache.rememberFallback(fullHistory);
-      }
-      if (!rows) {
-        const source = await this.openRows(urlFor(latestYear), deadline?.scope(ctx) ?? ctx);
-        sources.push(source);
-        rows = source.rows;
-      }
-      if (request.latestOnly)
-        appliedFilters.latest_mode = latestYear ? 'latest_year' : 'per_series';
-      const lookedUp = await resolving;
-      const resolved = lookedUp.map((entry) => entry.resolved);
-      const index = new DatasetIndex(resolved);
-      const summary = new ObservationSummary();
-      const raws = rows;
-      const decode = (raw: RawObservation) => {
-        const row = decodeObservation(raw, snapshot, index.find(raw));
-        summary.add(row);
-        return row;
-      };
-      // Per-series rows are already held whole, so row_count and the summary count every one, not only those the page read.
-      const perSeries = request.latestOnly && !latestYear;
-      const decoded =
-        perSeries && Array.isArray(raws)
-          ? raws.map(decode)
-          : (async function* () {
-              for await (const raw of raws) yield decode(raw);
-            })();
+    const resolved = datasets.map((dataset) => this.resolve(snapshot, dataset));
+    using deadline = new CallDeadline(
+      this.latestDeadlineMs,
+      request.latestOnly ? 'latest_only' : 'The query',
+      LATEST_TIMEOUT_HINT,
+    );
+    let latest: RawObservation[] | undefined;
+    if (request.latestOnly && !latestYear) {
+      latest = await this.latestPerSeries(history, ctx, deadline);
+      latestYear = latest === undefined;
+      if (latestYear) this.options.cache.rememberFallback(historyKey);
+    }
+    if (request.latestOnly) appliedFilters.latest_mode = latestYear ? 'latest_year' : 'per_series';
+    const index = new DatasetIndex(resolved);
+    const summary = new ObservationSummary();
+    const decode = (raw: RawObservation) => {
+      const row = decodeObservation(raw, snapshot, index.find(raw));
+      summary.add(row);
+      return row;
+    };
+    // Per-series rows are already held whole, so row_count and the summary count every one, not only those the page read.
+    const decoded = latest
+      ? latest.map(decode)
+      : this.streamRows(latestYear ? urlsFor(true) : history, deadline.scope(ctx), decode);
 
-      const { limit, offset } = request;
-      const outcome = await routeRows(this.options.bridge, {
-        ctx,
-        source: decoded,
-        schema: OBSERVATION_COLUMNS,
-        offset,
-        limit,
-        // Read through the cache boundary unless the row ceiling is lower.
-        minRead: CACHEABLE_ROWS + 1,
-        previewChars: this.options.previewChars,
-        maxRows: this.options.maxRows,
-        provenance: () => ({
-          sourceTool: 'ilostat_query_indicator',
-          queryParams: { ...appliedFilters },
-          datasets: fromCatalog(resolved),
-          coverage: {
-            refAreas: summary.refAreas,
-            ...(summary.periodMin ? { periodMin: summary.periodMin } : {}),
-            ...(summary.periodMax ? { periodMax: summary.periodMax } : {}),
-          },
-          basisCounts: { ...summary.basisCounts },
-          attribution: ATTRIBUTION,
-        }),
-      });
-      const { maxRows } = this.options;
-      if (outcome.kind === 'too_large') {
-        throw ctx.fail(
-          'result_too_large',
-          `The result passes the ${maxRows.toLocaleString('en-US')}-row ceiling, and rows ${(offset + 1).toLocaleString('en-US')}–${(offset + limit).toLocaleString('en-US')} reach past it; no page is read beyond the ceiling.`,
-          { maxRows, ...ctx.recoveryFor('result_too_large') },
+    const { limit, offset } = request;
+    const outcome = await routeRows(this.options.bridge, {
+      ctx,
+      source: decoded,
+      schema: OBSERVATION_COLUMNS,
+      offset,
+      limit,
+      // Read through the cache boundary unless the row ceiling is lower.
+      minRead: CACHEABLE_ROWS + 1,
+      previewChars: this.options.previewChars,
+      maxRows: this.options.maxRows,
+      provenance: () => ({
+        sourceTool: 'ilostat_query_indicator',
+        queryParams: { ...appliedFilters },
+        datasets: fromCatalog(resolved),
+        coverage: {
+          refAreas: summary.refAreas,
+          ...(summary.periodMin ? { periodMin: summary.periodMin } : {}),
+          ...(summary.periodMax ? { periodMax: summary.periodMax } : {}),
+        },
+        basisCounts: { ...summary.basisCounts },
+        attribution: ATTRIBUTION,
+      }),
+    });
+    const { maxRows } = this.options;
+    if (outcome.kind === 'too_large') {
+      throw ctx.fail(
+        'result_too_large',
+        `The result passes the ${maxRows.toLocaleString('en-US')}-row ceiling, and rows ${(offset + 1).toLocaleString('en-US')}–${(offset + limit).toLocaleString('en-US')} reach past it; no page is read beyond the ceiling.`,
+        { maxRows, ...ctx.recoveryFor('result_too_large') },
+      );
+    }
+
+    const notices = [
+      ...deferredNotices(remainingDatasetIds),
+      ...(latestYear ? [LATEST_YEAR_NOTICE] : []),
+      ...notApplicableNotices(datasets, codes),
+      ...unitNotices(resolved),
+    ];
+    // Per-series rows were read whole, so their counts are complete wherever the page stopped reading.
+    const complete = outcome.ended || latest !== undefined;
+    let withoutRows: AreaWithoutRows[] | undefined;
+    const lookedUp = await Promise.all(
+      datasets.map(async (dataset) => {
+        const has = breakdownsOf(dataset.classification);
+        const slots =
+          summary.rows === 0
+            ? BREAKDOWN_FIELDS.filter((field) => has[field] && codes[field].length > 0)
+            : [];
+        const missing = complete && areas.some((area) => !summary.hasRows(dataset.id, area));
+        const lists = await this.options.structure.lookup(
+          dataset,
+          missing ? ['ref_area', ...slots] : slots,
+          ctx,
+          deadline.signal,
         );
-      }
+        return { dataset, lists };
+      }),
+    );
+    if (summary.rows === 0) {
+      notices.push(...zeroRowFragments(lookedUp, codes, request, areas, sourceSelection, snapshot));
+    } else if (areas.length > 0 && complete) {
+      // Only a read that reached the end of the result can say an area has no rows.
+      const { entries, sentences } = areasWithoutRows(lookedUp, areas, summary);
+      withoutRows = entries;
+      notices.push(...sentences);
+    }
+    return {
+      appliedFilters,
+      ...(withoutRows ? { areasWithoutRows: withoutRows } : {}),
+      complete,
+      datasets: resolved,
+      maxRows,
+      notices,
+      outcome,
+      remainingDatasetIds,
+      summary,
+    };
+  }
 
-      const notices = [
-        ...deferredNotices(remainingDatasetIds),
-        ...(latestYear ? [LATEST_YEAR_NOTICE] : []),
-        ...notApplicableNotices(datasets, codes),
-        ...unitNotices(resolved),
-      ];
-      // Per-series rows were read whole, so their counts are complete wherever the page stopped reading.
-      const complete = outcome.ended || perSeries;
-      let withoutRows: AreaWithoutRows[] | undefined;
-      if (summary.rows === 0) {
-        notices.push(...zeroRowFragments(lookedUp, codes, request, areas, sourceSelection));
-      } else if (areas.length > 0 && complete) {
-        // Only a read that reached the end of the result can say an area has no rows.
-        const { entries, sentences } = areasWithoutRows(lookedUp, areas, summary);
-        withoutRows = entries;
-        notices.push(...sentences);
+  /** Open each transfer only when the page or staging needs its rows. */
+  private async *streamRows(
+    urls: readonly string[],
+    ctx: Context,
+    decode: (raw: RawObservation) => ObservationRow,
+  ) {
+    for (const url of urls) {
+      ctx.signal.throwIfAborted();
+      const source = await this.openRows(url, ctx);
+      try {
+        for await (const raw of source.rows) yield decode(raw);
+      } finally {
+        source.close();
       }
-      return {
-        appliedFilters,
-        ...(withoutRows ? { areasWithoutRows: withoutRows } : {}),
-        complete,
-        datasets: resolved,
-        maxRows,
-        notices,
-        outcome,
-        remainingDatasetIds,
-        summary,
-      };
-    } finally {
-      for (const source of sources) source.close();
-      deadline?.clear();
     }
   }
 
   /**
-   * The `latest_only` rows of `url`'s full history, reduced per series. Gives up
+   * The `latest_only` rows of all runs, reduced per series. Gives up
    * — `undefined`, and the caller falls back to upstream's latest year per area —
    * when more than `ILOSTAT_MAX_ROWS` rows arrive, the body passes its byte cap,
    * stalls or drops mid-response, or the read outlasts its share of the call's
@@ -624,33 +663,32 @@ export class ObservationService {
    * before the body propagate.
    */
   private async latestPerSeries(
-    url: string,
+    urls: readonly string[],
     ctx: Context,
     deadline: CallDeadline,
-    sources: RowSource[],
   ): Promise<RawObservation[] | undefined> {
     const budget = AbortSignal.timeout(this.perSeriesReadMs);
-    let source: RowSource | undefined;
-    try {
-      source = await this.openRows(url, deadline.scope(ctx, budget));
-      sources.push(source);
-      const latest = new LatestBySeries();
-      for await (const raw of source.rows) {
-        latest.add(raw);
-        if (latest.read > this.options.maxRows) {
-          source.close();
-          return;
+    const scope = deadline.scope(ctx, budget);
+    const latest = new LatestBySeries();
+    for (const url of urls) {
+      let source: RowSource | undefined;
+      try {
+        scope.signal.throwIfAborted();
+        source = await this.openRows(url, scope);
+        for await (const raw of source.rows) {
+          latest.add(raw);
+          if (latest.read > this.options.maxRows) return;
         }
+      } catch (error) {
+        if (deadline.expired || ctx.signal.aborted) throw error;
+        const failedMidBody = source !== undefined && isTimeoutOrUnavailable(error);
+        if (!budget.aborted && !isUpstreamTooLarge(error) && !failedMidBody) throw error;
+        return;
+      } finally {
+        source?.close();
       }
-      return latest.rows();
-    } catch (error) {
-      if (deadline.expired || ctx.signal.aborted) throw error;
-      // A body that stalls or drops is far more exposed on a full history than on the latestyear body.
-      const failedMidBody = source !== undefined && isTimeoutOrUnavailable(error);
-      if (!budget.aborted && !isUpstreamTooLarge(error) && !failedMidBody) throw error;
-      source?.close();
-      return;
     }
+    return latest.rows();
   }
 
   /**
@@ -693,8 +731,19 @@ export class ObservationService {
     }
 
     checkSliceBreakdowns(dataset, codes, ctx);
-    const lookup = await this.lookupStructure(snapshot, dataset, ctx);
-    const slice = resolveSlice(dataset, codes, lookup, ctx);
+    using deadline = new CallDeadline(
+      this.latestDeadlineMs,
+      'The comparison',
+      'Narrow ref_areas or area_group, or lower change_years, then call again.',
+    );
+    const slice = await resolveSlice(
+      snapshot,
+      dataset,
+      codes,
+      this.options.structure,
+      ctx,
+      deadline.signal,
+    );
     const areas = [...new Set([...codes.refAreas, ...(group?.members ?? [])])];
 
     const latestFrom = this.now().getUTCFullYear() - request.lookbackYears;
@@ -724,7 +773,7 @@ export class ObservationService {
         ...(filters.time_to === undefined ? {} : { timeTo: filters.time_to }),
       });
 
-    const resolved = this.resolve(snapshot, dataset, lookup);
+    const resolved = this.resolve(snapshot, dataset);
     // Period mode reads only the two endpoints and the break-marked rows between them.
     const keep = period
       ? (raw: RawObservation) =>
@@ -740,33 +789,24 @@ export class ObservationService {
        * alone, what remains. A read of the years between that fell back within the
        * cache TTL is not repeated, so a later page goes straight to the two periods.
        */
-      const deadline = new CallDeadline(
-        this.latestDeadlineMs,
-        'The comparison',
-        'Narrow ref_areas or area_group, or lower change_years, then call again.',
-      );
-      try {
-        const between = urlFor(time);
-        if (!this.options.cache.fellBack(between)) {
-          const budget = AbortSignal.timeout(this.perSeriesReadMs);
-          try {
-            candidates = await read(deadline.scope(ctx, budget));
-          } catch (error) {
-            const outlasted = budget.aborted && !deadline.expired && !ctx.signal.aborted;
-            if (!outlasted && !isUpstreamTooLarge(error)) throw error;
-            this.options.cache.rememberFallback(between);
-          }
+      const between = urlFor(time);
+      if (!this.options.cache.fellBack(between)) {
+        const budget = AbortSignal.timeout(this.perSeriesReadMs);
+        try {
+          candidates = await read(deadline.scope(ctx, budget));
+        } catch (error) {
+          const outlasted = budget.aborted && !deadline.expired && !ctx.signal.aborted;
+          if (!outlasted && !isUpstreamTooLarge(error)) throw error;
+          this.options.cache.rememberFallback(between);
         }
-        if (!candidates) {
-          time = { time: [period, changeBase] };
-          endpointsOnly = true;
-          candidates = await read(deadline.scope(ctx));
-        }
-      } finally {
-        deadline.clear();
+      }
+      if (!candidates) {
+        time = { time: [period, changeBase] };
+        endpointsOnly = true;
+        candidates = await read(deadline.scope(ctx));
       }
     } else {
-      candidates = await read(ctx);
+      candidates = await read(deadline.scope(ctx));
     }
     const appliedFilters: CompareAppliedFilters = {
       dataset_id: dataset.id,
@@ -780,7 +820,6 @@ export class ObservationService {
       best_source: 'upstream default (yes)',
     };
 
-    const covered = coveredAreas(lookup.structure);
     const comparison = compareAreas({
       areas,
       candidates,
@@ -789,7 +828,6 @@ export class ObservationService {
       decode: (raw) => decodeObservation(raw, snapshot, resolved),
       ...(endpointsOnly ? { betweenRead: false } : {}),
       ...(request.changeYears === undefined ? {} : { changeYears: request.changeYears }),
-      ...(covered ? { coveredAreas: covered } : {}),
     });
     const notices = comparisonNotices(comparison);
     if (endpointsOnly) {
@@ -797,10 +835,19 @@ export class ObservationService {
         `The periods from ${changeBase} to ${period} were too many to read within this call's size and time limits, so only ${changeBase} and ${period} were read: break_in_series is true where the current value marks a break and null elsewhere, since a break between them is unknown. Narrow ref_areas or area_group, or lower change_years, to check the periods between.`,
       );
     }
-    if (!covered) {
-      notices.push(
-        `The area list of ${dataset.id} is unavailable from the ILOSTAT structure service, so no missing area is marked not_covered, even one ${dataset.id} does not cover.`,
+    if (comparison.missing.length) {
+      const coverage = await this.options.structure.lookup(
+        dataset,
+        ['ref_area'],
+        ctx,
+        deadline.signal,
       );
+      if (coverage.ref_area) applyCoverage(comparison.missing, coverage.ref_area);
+      else {
+        notices.push(
+          `The area list of ${dataset.id} is unavailable, so no missing area is marked not_covered.`,
+        );
+      }
     }
     notices.push(...unitNotices([resolved]));
 
@@ -874,47 +921,12 @@ export class ObservationService {
     return candidates;
   }
 
-  /**
-   * Cutoff and unit per dataset, with the structure lookup that labels the unit,
-   * looked up in parallel. Rejects as `lookupStructure` does.
-   */
-  private resolveDatasets(
-    snapshot: CatalogSnapshot,
-    datasets: readonly Dataset[],
-    ctx: Context,
-  ): Promise<LookedUpDataset[]> {
-    return Promise.all(
-      datasets.map(async (dataset) => {
-        const lookup = await this.lookupStructure(snapshot, dataset, ctx);
-        return { lookup, resolved: this.resolve(snapshot, dataset, lookup) };
-      }),
-    );
-  }
-
-  private resolve(
-    snapshot: CatalogSnapshot,
-    dataset: Dataset,
-    lookup: StructureLookup,
-  ): ResolvedDataset {
+  private resolve(snapshot: CatalogSnapshot, dataset: Dataset): ResolvedDataset {
     return {
       dataset,
       cutoff: this.options.catalog.projectionCutoff(indicatorOf(snapshot, dataset), snapshot),
-      ...(dataset.unit ? { unit: labelUnit(dataset.unit, lookup.structure) } : {}),
+      ...(dataset.unit ? { unit: dataset.unit } : {}),
     };
-  }
-
-  /**
-   * The cached SDMX structure of a dataset's indicator. An SDMX outage or a
-   * missing dataflow comes back `unavailable`; the lookup rejects only for the
-   * caller's cancellation or shutdown, and those fail the call.
-   */
-  private lookupStructure(
-    snapshot: CatalogSnapshot,
-    dataset: Dataset,
-    ctx: Context,
-  ): Promise<StructureLookup> {
-    const indicator = indicatorOf(snapshot, dataset);
-    return this.options.structure.lookup(indicator.code, indicator.lastUpdate, ctx);
   }
 
   /**
@@ -1001,8 +1013,7 @@ function checkPeriodFrequency(
 }
 
 /**
- * A code for a breakdown the dataset lacks fails `invalid_slice`. Needs no SDMX
- * structure, so it runs before the lookup starts.
+ * A code for a breakdown the dataset lacks fails `invalid_slice` before metadata is requested.
  */
 function checkSliceBreakdowns(
   dataset: Dataset,
@@ -1022,17 +1033,19 @@ function checkSliceBreakdowns(
 
 /**
  * The compared slice. `sex` defaults to SEX_T on a dataset with a sex breakdown;
- * `classif1`/`classif2` default to the dataset's total codes from its SDMX default
- * view. A breakdown needing a default while the structure is unavailable fails
+ * `classif1`/`classif2` default to the first queryable total in each list.
+ * A breakdown needing a default while its list is unavailable fails
  * `structure_unavailable`, naming every such breakdown; one with no total and no
  * code given fails `invalid_slice`.
  */
-function resolveSlice(
+async function resolveSlice(
+  snapshot: CatalogSnapshot,
   dataset: Dataset,
   codes: BreakdownCodes,
-  lookup: StructureLookup,
+  structure: StructureService,
   ctx: FailingContext<'invalid_slice' | 'structure_unavailable'>,
-): CompareSlice {
+  deadline: AbortSignal,
+): Promise<CompareSlice> {
   const has = breakdownsOf(dataset.classification);
   const slice: CompareSlice = { defaulted: [] };
   const sex = codes.sex[0];
@@ -1041,25 +1054,24 @@ function resolveSlice(
     slice.sex = 'SEX_T';
     slice.defaulted.push('sex');
   }
+  const needed: ('classif1' | 'classif2')[] = [];
   for (const slot of ['classif1', 'classif2'] as const) {
     const code = codes[slot][0];
     if (code) slice[slot] = code;
+    else if (has[slot]) needed.push(slot);
   }
-  const undefaulted = (['classif1', 'classif2'] as const).filter(
-    (slot) => has[slot] && !slice[slot],
-  );
-  if (undefaulted.length === 0) return slice;
 
-  const structure = lookup.status === 'complete' ? lookup.structure : undefined;
-  if (!structure) {
+  const lists = await structure.lookup(dataset, needed, ctx, deadline);
+  const missing = needed.filter((slot) => !lists[slot]);
+  if (missing.length) {
     throw ctx.fail(
       'structure_unavailable',
-      `The total codes of ${dataset.id} could not be read from the ILOSTAT structure service, so ${undefaulted.join(' and ')} ${undefaulted.length > 1 ? 'have' : 'has'} no default.`,
-      { datasetId: dataset.id, fields: undefaulted, ...ctx.recoveryFor('structure_unavailable') },
+      `The total codes of ${dataset.id} are unavailable, so ${missing.join(' and ')} ${missing.length > 1 ? 'have' : 'has'} no default.`,
+      { datasetId: dataset.id, fields: missing, ...ctx.recoveryFor('structure_unavailable') },
     );
   }
-  for (const slot of undefaulted) {
-    const total = structure.defaultSlice[slot];
+  for (const slot of needed) {
+    const total = defaultClassification(snapshot, lists, slot);
     if (!total) {
       throw ctx.fail(
         'invalid_slice',
@@ -1086,7 +1098,7 @@ function deferredNotices(remaining: readonly string[]): string[] {
   ];
 }
 
-/** Discloses each breakdown filter a requested dataset cannot apply — upstream returns its rows unfiltered. */
+/** Discloses each filter omitted from a dataset's request. */
 function notApplicableNotices(datasets: readonly Dataset[], codes: BreakdownCodes): string[] {
   const notices: string[] = [];
   for (const field of BREAKDOWN_FIELDS) {
@@ -1107,16 +1119,6 @@ function unitNotices(datasets: readonly ResolvedDataset[]): string[] {
   return ids.length > 0 ? [`The ILOSTAT catalog lists no unit for ${ids.join(', ')}.`] : [];
 }
 
-/** The codes a structure lists for one filter; `undefined` when it has no such dimension. */
-function structureCodes(
-  structure: IndicatorStructure,
-  field: BreakdownField,
-): Set<string> | undefined {
-  const codes =
-    field === 'sex' ? structure.sexCodes : structure[field]?.codes.map((code) => code.code);
-  return codes ? new Set(codes) : undefined;
-}
-
 /** The years a request's period filters span; `undefined` when it sets none. */
 function requestedYears(request: QueryRequest): { from: number; to: number } | undefined {
   if (request.time) return { from: periodYear(request.time), to: periodYear(request.time) };
@@ -1128,11 +1130,6 @@ function requestedYears(request: QueryRequest): { from: number; to: number } | u
 }
 
 const LISTS_AREAS = 'ilostat_describe_indicator lists the areas it covers.';
-
-/** The areas a dataset's SDMX structure lists; `undefined` when the structure is unavailable. */
-function coveredAreas(structure: IndicatorStructure | undefined): Set<string> | undefined {
-  return structure && new Set(structure.refAreas);
-}
 
 /** Areas a dataset's structure leaves out: ten named, the rest counted. */
 function uncoveredSentence(areas: readonly string[], datasetId: string): string {
@@ -1152,7 +1149,7 @@ export interface AreaWithoutRows {
 /**
  * The requested areas each queried dataset returned no rows for — datasets in
  * request order, areas in the order sent — and one sentence per dataset and
- * reason. `not_covered` is an area the dataset's SDMX structure leaves out of its
+ * reason. `not_covered` is an area the dataset leaves out of its
  * area list; `no_rows` one it lists, or any area when that list is unavailable,
  * which a last sentence says. Meaningful only over every row of a non-empty result.
  */
@@ -1163,11 +1160,8 @@ function areasWithoutRows(
 ): { entries: AreaWithoutRows[]; sentences: string[] } {
   const entries: AreaWithoutRows[] = [];
   const sentences: string[] = [];
-  for (const {
-    lookup: { structure },
-    resolved: { dataset },
-  } of datasets) {
-    const covered = coveredAreas(structure);
+  for (const { lists, dataset } of datasets) {
+    const covered = lists.ref_area;
     const found = areas
       .filter((area) => !summary.hasRows(dataset.id, area))
       .map(
@@ -1190,7 +1184,7 @@ function areasWithoutRows(
     }
     if (!covered && found.length > 0) {
       sentences.push(
-        `The area list of ${dataset.id} is unavailable from the ILOSTAT structure service, so no area is marked not_covered.`,
+        `The area list of ${dataset.id} is unavailable, so no area is marked not_covered.`,
       );
     }
   }
@@ -1199,10 +1193,9 @@ function areasWithoutRows(
 
 /**
  * Why a query matched nothing, naming only causes that can hold: a code or area
- * the dataset's SDMX structure does not list, a window outside its coverage, a
- * named source under `best`, and `secondary` with no secondary source. Without a
- * structure, a code or area filter is named as a possible cause, since it cannot
- * be checked.
+ * the dataset does not list, a window outside its coverage, a
+ * named source outside the requested areas or under `best`. An unavailable
+ * dictionary leaves membership unknown.
  */
 function zeroRowFragments(
   datasets: readonly LookedUpDataset[],
@@ -1210,28 +1203,37 @@ function zeroRowFragments(
   request: QueryRequest,
   areas: readonly string[],
   sourceSelection: SourceSelection,
+  snapshot: CatalogSnapshot,
 ): string[] {
   const fragments: string[] = [];
   const years = requestedYears(request);
-  for (const {
-    lookup: { structure },
-    resolved: { dataset },
-  } of datasets) {
+  for (const { lists, dataset } of datasets) {
     const has = breakdownsOf(dataset.classification);
     const unused: string[] = [];
     const unchecked: string[] = [];
     for (const field of BREAKDOWN_FIELDS) {
       if (!has[field]) continue;
-      const inUse = structure && structureCodes(structure, field);
+      const inUse = lists[field];
       if (inUse) unused.push(...codes[field].filter((code) => !inUse.has(code)));
       else unchecked.push(...codes[field]);
     }
-    const listsCodes = `ilostat_describe_indicator ${dataset.id} lists the codes it uses.`;
     if (unused.length > 0) {
-      fragments.push(`${dataset.id} does not use ${unused.join(', ')} — ${listsCodes}`);
+      const mismatch = `${dataset.id} does not use ${unused.join(', ')}`;
+      // Describe shows breakdowns only when every applicable dictionary loads.
+      if (unchecked.length > 0) fragments.push(`${mismatch}.`);
+      else {
+        const condition = BREAKDOWN_FIELDS.some((field) => has[field] && !lists[field])
+          ? ' when all breakdown lists are available'
+          : '';
+        fragments.push(
+          `${mismatch} — ilostat_describe_indicator ${dataset.id} lists the codes it uses${condition}.`,
+        );
+      }
     }
     if (unchecked.length > 0) {
-      fragments.push(`${dataset.id} may not use ${unchecked.join(', ')} — ${listsCodes}`);
+      fragments.push(
+        `The code list of ${dataset.id} is unavailable, so use of ${unchecked.join(', ')} was not checked.`,
+      );
     }
     if (years && (years.to < dataset.dataStart || years.from > dataset.dataEnd)) {
       fragments.push(
@@ -1239,13 +1241,22 @@ function zeroRowFragments(
       );
     }
     if (areas.length > 0) {
-      const covered = coveredAreas(structure);
+      const covered = lists.ref_area;
       const uncovered = covered ? areas.filter((area) => !covered.has(area)) : [];
       if (!covered) {
-        fragments.push(`Some requested areas have no ${dataset.id} data — ${LISTS_AREAS}`);
+        fragments.push(
+          `The area list of ${dataset.id} is unavailable, so coverage of ${nameCodes(areas)} was not checked.`,
+        );
       } else if (uncovered.length > 0) {
         fragments.push(uncoveredSentence(uncovered, dataset.id));
       }
+    }
+  }
+  if (areas.length > 0) {
+    for (const code of codes.sources) {
+      const area = snapshot.sources.get(code)?.refArea;
+      if (area && !areas.includes(area))
+        fragments.push(`${code} belongs to ${area}, outside the requested areas.`);
     }
   }
   if (codes.sources.length > 0 && sourceSelection === 'best') {

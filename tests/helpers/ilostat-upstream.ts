@@ -2,7 +2,7 @@
  * @fileoverview Recorded-shape ILOSTAT upstream for the test suite: the trimmed
  * rplumber tables of contents and dictionaries, the whole live indicator catalog
  * for catalog-wide search tests, the `/data/indicator` CSV and
- * `/data/ref_area` JSON bodies, and the SDMX structure documents
+ * `/data/ref_area` JSON bodies, and the dataset-specific lists
  * under `tests/fixtures/`, served through the framework's strict fetch fake; an
  * emulator that filters a recorded CSV by the request's parameters, read as
  * upstream reads them (a literal `+` joins a list; `%2B` inside `id` names one
@@ -40,8 +40,7 @@ import { type IlostatServices, initIlostatServices } from '@/services/ilostat-se
 import { ObservationService } from '@/services/observations/observation-service.js';
 import { ResponseCache } from '@/services/observations/response-cache.js';
 import { ProfileService } from '@/services/profile/profile-service.js';
-import { RplumberClient } from '@/services/rplumber/rplumber-client.js';
-import { SdmxClient } from '@/services/sdmx/sdmx-client.js';
+import { type DatasetSlot, RplumberClient } from '@/services/rplumber/rplumber-client.js';
 import type {
   FetchFn,
   PacingOptions,
@@ -51,7 +50,6 @@ import type {
 } from '@/services/upstream/upstream-http.js';
 
 export const RPLUMBER_ORIGIN = 'https://rplumber.ilo.org';
-export const SDMX_ORIGIN = 'https://sdmx.ilo.org';
 export const TEST_USER_AGENT =
   'ilostat-mcp-server/0.0.0-test (+https://github.com/cyanheads/ilostat-mcp-server)';
 
@@ -166,9 +164,8 @@ export const INDICATOR_CSV = {
   /** KEN SEX_T 15+ under `best_source=all`: a trailing `best_source` column (1/0) and a note code (`T5:1429`) the dictionary lacks. */
   bestSourceAll: 'rplumber/une-deap-best-source-all.csv',
   /**
-   * `id=LAP_2GDP_NOC_RT_A+UNE_2EAP_SEX_AGE_RT_A&ref_area=KEN&classif1=AGE_YTHADULT_YGE15&time=2020`:
-   * the two datasets' header union with no note columns; the LAP row (empty sex and
-   * classif1) passed the classif1 filter unfiltered.
+   * KEN 2020 header union for LAP_2GDP_NOC_RT_A and UNE_2EAP_SEX_AGE_RT_A.
+   * Only the second dataset has a sex and an age breakdown.
    */
   multiDatasetUnion: 'rplumber/multi-dataset-union.csv',
   /** A valid dataset with an unknown `ref_area`: `200` with the header row only. */
@@ -301,25 +298,9 @@ export function tooManyRequests(retryAfter?: string): Response {
   });
 }
 
-/** A plain-text SDMX response, the shape of every SDMX error body. */
-export function sdmxText(body: string, status: number): Response {
-  return new Response(body, { status, headers: { 'content-type': 'text/plain' } });
-}
-
-export const SDMX_404_NO_STRUCTURE = 'Could not find requested structures';
-export const SDMX_500_ORA =
-  'ORA-00936: missing expression\nhttps://docs.oracle.com/error-help/db/ora-00936/';
-
-/** The recorded SDMX-JSON structure document for an indicator. */
-export function structureDocument(indicator: string): Record<string, unknown> {
-  return JSON.parse(fixtureText(`sdmx/structure-${indicator}.json`)) as Record<string, unknown>;
-}
-
-export function structureResponse(document: unknown): Response {
-  return new Response(JSON.stringify(document), {
-    status: 200,
-    headers: { 'content-type': 'application/vnd.sdmx.structure+json; version=1.0; charset=utf-8' },
-  });
+/** One dataset dictionary response with only the fields the client reads. */
+export function structureResponse(codes: string[]): Response {
+  return rplumberBody(codes.map((code) => ({ code })));
 }
 
 function hasPath(request: Request, origin: string, pathname: string): boolean {
@@ -375,9 +356,8 @@ const csvCells = (line: string): string[] =>
  * Emulates `/data/indicator` over a recorded CSV body: keeps the rows the request
  * selects by `id` (its indicator codes), `ref_area`, `sex`, `classif1`, `classif2`,
  * `source`, `time` (`+`-joined periods), `timefrom`, and `timeto` (years), every
- * list read as {@link upstreamParams} reads it. A code filter applies only to rows
- * whose cell for it is non-empty — upstream's rule: a dataset without the breakdown
- * passes through unfiltered. `latestyear=TRUE` keeps the rows at the latest period
+ * list read as {@link upstreamParams} reads it. The route rejects a filter on a
+ * missing slot before filtering rows. `latestyear=TRUE` keeps the rows at the latest period
  * of each area and indicator (per frequency), every sex and breakdown series
  * sharing it — the upstream definition, checked against the recorded CHN capture.
  * It is applied after the other filters; no recorded capture tells that apart from
@@ -413,7 +393,7 @@ export function filterIndicatorCsv(csv: string, url: URL): string {
     return (
       (!indicators ||
         [...indicators].some((id) => id.replace(/_[AQM]$/, '') === cell('indicator'))) &&
-      codeFilters.every(({ name, allowed }) => cell(name) === '' || allowed.has(cell(name))) &&
+      codeFilters.every(({ name, allowed }) => allowed.has(cell(name))) &&
       (!periods || periods.has(cell('time'))) &&
       (from === undefined || year >= from) &&
       (to === undefined || year <= to)
@@ -485,15 +465,27 @@ export function filterRefAreaRows(rows: RawRow[], url: URL): RawRow[] {
  * when an `id` element holds a `+` that arrived percent-encoded.
  */
 export function indicatorDataRoute(csv: string): FetchMockRoute {
+  const { indicatorToc } = observationCatalogFixture();
   return {
     method: 'GET',
     match: (request) => isIndicatorData(request),
     respond: (request) => {
       const url = new URL(request.url);
-      const joinedAsOne = requestedIds(url).find((id) => id.includes('+'));
-      return joinedAsOne
-        ? invalidDatasetResponse(joinedAsOne)
-        : csvResponse(filterIndicatorCsv(csv, url));
+      for (const id of requestedIds(url)) {
+        if (id.includes('+')) return invalidDatasetResponse(id);
+        const dataset = indicatorToc.find((row) => row.id === id);
+        if (!dataset) continue;
+        const fields =
+          typeof dataset.classification === 'string' ? dataset.classification.split('_') : [];
+        const slots = fields.filter((field) => field !== 'SEX').length;
+        if (
+          (url.searchParams.has('sex') && !fields.includes('SEX')) ||
+          (url.searchParams.has('classif1') && slots < 1) ||
+          (url.searchParams.has('classif2') && slots < 2)
+        )
+          return Response.json({ error: 'Internal processing error' }, { status: 500 });
+      }
+      return csvResponse(filterIndicatorCsv(csv, url));
     },
   };
 }
@@ -629,18 +621,24 @@ export function isDictionary(request: Request, dictionary: string): boolean {
   );
 }
 
-/** An SDMX dataflow-structure request (for `indicator`, when given). */
-export function isStructureRequest(request: Request, indicator?: string): boolean {
-  const url = new URL(request.url);
-  if (url.origin !== SDMX_ORIGIN) return false;
-  return indicator === undefined
-    ? /^\/rest\/dataflow\/ILO\/DF_[^/]+\/latest$/.test(url.pathname)
-    : url.pathname === `/rest/dataflow/ILO/DF_${indicator}/latest`;
+/** A dataset dictionary request, optionally restricted to a dataset and slot. */
+export function isStructureRequest(request: Request, id?: string, slot?: DatasetSlot): boolean {
+  const params = new URL(request.url).searchParams;
+  return (
+    isRplumber(request, '/metadata/dataset') &&
+    (id === undefined || params.get('id') === id) &&
+    (slot === undefined || params.get('var') === slot)
+  );
 }
 
 /** Routes serving the catalog fixture, read at request time so a test can change it between loads. */
 export function catalogRoutes(fixture: CatalogFixture): FetchMockRoute[] {
   return [
+    {
+      method: 'GET',
+      match: 'https://rplumber.ilo.org/aggregate/region?format=.csv',
+      respond: () => csvResponse('region,region.label,ref_area\nX01,World,KEN\nX88,G7,USA\n'),
+    },
     {
       method: 'GET',
       match: (request) => isRplumber(request, '/metadata/toc/indicator'),
@@ -664,30 +662,35 @@ export function catalogRoutes(fixture: CatalogFixture): FetchMockRoute[] {
   ];
 }
 
-/** Structure route for `indicator`: the recorded document unless `respond` replaces it. */
-export function structureRoute(indicator: string, respond?: FetchMockResponder): FetchMockRoute {
+/** Override one dataset's metadata responses, optionally for only one slot. */
+export function structureRoute(
+  id: string,
+  respond: FetchMockResponder,
+  slot?: DatasetSlot,
+): FetchMockRoute {
   return {
     method: 'GET',
-    match: (request) => isStructureRequest(request, indicator),
-    respond: respond ?? (() => structureResponse(structureDocument(indicator))),
+    match: (request) => isStructureRequest(request, id, slot),
+    respond,
   };
 }
 
-/**
- * Every recorded SDMX structure, and a 404 for any other dataflow, as SDMX
- * answers an indicator it lacks. No data route: a `/rest/data/` request has
- * no match and fails the strict fake.
- */
-export function sdmxFixtureRoutes(): FetchMockRoute[] {
+/** Trimmed lists by frequency. A missing dictionary returns 404 and a missing slot returns []. */
+export function structureFixtureRoutes(): FetchMockRoute[] {
+  const lists: Record<string, Partial<Record<DatasetSlot, string[]>>> = JSON.parse(
+    fixtureText('rplumber/dataset-codes.json'),
+  );
   return [
-    structureRoute('UNE_DEAP_SEX_AGE_RT'),
-    structureRoute('LAP_2LID_QTL_RT'),
-    structureRoute('EMP_TEMP_SEX_INS_DSB_NB'),
-    structureRoute('SDG_0552_NOC_RT'),
+    ...Object.entries(lists).map(([id, slots]) =>
+      structureRoute(id, (request) => {
+        const slot = new URL(request.url).searchParams.get('var');
+        return structureResponse(Object.entries(slots).find(([key]) => key === slot)?.[1] ?? []);
+      }),
+    ),
     {
       method: 'GET',
       match: (request) => isStructureRequest(request),
-      respond: () => sdmxText(SDMX_404_NO_STRUCTURE, 404),
+      respond: () => Response.json({ error: 'Dataset dictionary not found' }, { status: 404 }),
     },
   ];
 }
@@ -732,7 +735,6 @@ export interface WireOptions {
   /** Extra routes, matched before the fixture routes. */
   routes?: FetchMockRoute[];
   rplumber?: Partial<UpstreamClientOptions>;
-  sdmx?: Partial<UpstreamClientOptions>;
 }
 
 export interface WiredServices {
@@ -743,7 +745,7 @@ export interface WiredServices {
 
 /**
  * Wires the ILOSTAT services the tool handlers read through
- * `initIlostatServices({ rplumber, sdmx, catalog, canvas, now })`, both clients
+ * `initIlostatServices({ rplumber, catalog, canvas, now })`, one client
  * over one fetch fake serving the fixtures. The catalog is not started: the first
  * `ready()` loads it on demand, and no refresh timer is armed. With `observations`,
  * the observation and profile services are rebuilt in the returned services object
@@ -754,18 +756,17 @@ export function wireServices(options: WireOptions = {}): WiredServices {
   const http = createFetchMock([
     ...(options.routes ?? []),
     ...catalogRoutes(fixture),
-    ...sdmxFixtureRoutes(),
+    ...structureFixtureRoutes(),
   ]);
   const now = options.now ?? (() => FIXED_NOW);
   const rplumber = new RplumberClient(clientOptions(http.fetch, options.rplumber));
-  const sdmx = new SdmxClient(clientOptions(http.fetch, options.sdmx));
   const catalog = new CatalogService({
     rplumber,
     now,
     refreshIntervalMs: 0,
     ...(options.readyTimeoutMs === undefined ? {} : { readyTimeoutMs: options.readyTimeoutMs }),
   });
-  const services = initIlostatServices({ rplumber, sdmx, catalog, canvas: options.canvas, now });
+  const services = initIlostatServices({ rplumber, catalog, canvas: options.canvas, now });
   if (options.observations) {
     const config = getServerConfig();
     const limits = options.observations;

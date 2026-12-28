@@ -433,14 +433,14 @@ describe('df_ names in SQL', () => {
     );
     expect(described.dataframes[0]).toMatchObject({
       query_params: { sql, derived_from: [name] },
-      datasets: [{ dataset_id: UNE, unit_multiplier: 0, unit_multiplier_label: 'Units' }],
+      datasets: [{ dataset_id: UNE, unit_multiplier: 0, unit_multiplier_label: 'units' }],
     });
     const text = (dataframeDescribeTool.format?.(described) ?? [])
       .map((block) => (block.type === 'text' ? block.text : ''))
       .join('\n');
     expect(text).toContain(`"derived_from":["${name}"]`);
     expect(text).toContain(`- Dataset: ${UNE} — `);
-    expect(text).toContain('multiplier 0 (Units)');
+    expect(text).toContain('multiplier 0 (units)');
   });
 
   it('fails missing_table for an unstaged df_ name inside query() in a comment-led read, on both surfaces', async () => {
@@ -831,6 +831,71 @@ describe('a SELECT over a staged dataframe', () => {
     });
     expect(render(result)).not.toContain('Registered as');
     expect(await describedNames(undefined, staging)).toEqual([name]);
+  });
+});
+
+describe('projected names', () => {
+  it('keeps repeated aliases in projection order on both surfaces', async () => {
+    wireCanvas();
+    const result = await runToolContract(dataframeQueryTool, {
+      sql: 'SELECT 7 AS x, 8 AS y, 9 AS x, 10 AS x',
+    });
+    expect(result.structuredContent).toMatchObject({
+      columns: ['x', 'y', 'x:1', 'x:2'],
+      rows: [{ x: 7, y: 8, 'x:1': 9, 'x:2': 10 }],
+    });
+    expect(contentText(result)).toContain('| x | y | x:1 | x:2 |');
+    expect(contentText(result)).toContain('| 7 | 8 | 9 | 10 |');
+  });
+
+  it.each([
+    { sql: 'SELECT 7 AS x, 8 AS x WHERE false' },
+    { sql: 'SELECT 7 AS x, 8 AS x', preview: 0 },
+  ])('names every column even without preview rows for %o', async (args) => {
+    wireCanvas();
+    const result = await runToolContract(dataframeQueryTool, args);
+    expect(result.structuredContent).toMatchObject({ columns: ['x', 'x:1'], rows: [] });
+    expect(contentText(result)).toContain('Columns: x, x:1');
+  });
+
+  it('uses the stored names when DuckDB resolves the collision during registration', async () => {
+    wireCanvas();
+    const result = await runToolContract(dataframeQueryTool, {
+      sql: 'SELECT 7 AS x, 8 AS x, 9 AS "x:1"',
+      register_as: 'df_NAMES_00001',
+    });
+    expect(result.structuredContent).toMatchObject({
+      columns: ['x', 'x_1', 'x:1'],
+      rows: [{ x: 7, x_1: 8, 'x:1': 9 }],
+    });
+    expect(contentText(result)).toContain('| x | x_1 | x:1 |');
+    expect(contentText(result)).toContain('| 7 | 8 | 9 |');
+  });
+
+  it.each([
+    'SELECT 7 AS x, 8 AS x, 9 AS "x:1"',
+    'SELECT 7 AS "x:1", 8 AS x, 9 AS x',
+    'SELECT 7 AS "__proto__", 8 AS constructor',
+  ])('refuses a lossy row mapping for %s', async (sql) => {
+    wireCanvas();
+    const result = await runToolContract(dataframeQueryTool, { sql });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: { reason: 'invalid_sql', recovery: { hint: expect.stringContaining('aliases') } },
+      },
+    });
+    expect(contentText(result)).toContain('aliases');
+  });
+
+  it('discards an unrepresentable registered preview without reserving its name', async () => {
+    wireCanvas();
+    const ctx = newContext();
+    const register_as = 'df_NAMES_00002';
+    const error = await failure({ sql: 'SELECT 7 AS "__proto__"', register_as }, ctx);
+    expect(error.data?.reason).toBe('invalid_sql');
+    expect(await describedNames(undefined, ctx)).toEqual([]);
+    const retry = await runQuery({ sql: 'SELECT 7 AS "x:1", 8 AS constructor', register_as }, ctx);
+    expect(retry.rows).toEqual([{ 'x:1': 7, constructor: 8 }]);
   });
 });
 
@@ -1389,6 +1454,44 @@ describe('inline size budget', () => {
 });
 
 describe('errors', () => {
+  it('keeps the binder’s cast advice on both surfaces without repeating the SQL', async () => {
+    wireCanvas();
+    const result = await runToolContract(dataframeQueryTool, {
+      sql: "SELECT sum(code) FROM (VALUES ('123')) AS t(code)",
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'invalid_sql',
+          recovery: { hint: expect.stringContaining('TRY_CAST(column AS DOUBLE)') },
+          binderMessage: expect.stringContaining('LINE 1:'),
+        },
+      },
+    });
+    const text = readMarkdown(contentText(result));
+    expect(text).toContain('TRY_CAST(column AS DOUBLE)');
+    expect(text).not.toContain('LINE 1:');
+  });
+
+  it('suggests narrowing a query that exhausts canvas memory on both surfaces', async () => {
+    wireCanvas();
+    vi.spyOn(CanvasInstance.prototype, 'query').mockRejectedValueOnce(
+      databaseError('Out of Memory Error: allocation failed', { reason: 'query_out_of_memory' }),
+    );
+    const result = await runToolContract(dataframeQueryTool, { sql: 'SELECT 1' });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.DatabaseError,
+        data: {
+          reason: 'query_out_of_memory',
+          recovery: { hint: expect.stringContaining('Filter rows') },
+        },
+      },
+    });
+    expect(readMarkdown(contentText(result))).toContain('Filter rows');
+  });
+
   it('logs the reasons a caller’s SQL causes at notice, the canvas outage at error', () => {
     const severities = Object.fromEntries(
       (dataframeQueryTool.errors ?? []).map((entry: { reason: string; severity?: string }) => [
@@ -1402,6 +1505,7 @@ describe('errors', () => {
       missing_table: 'notice',
       invalid_sql: 'notice',
       sql_execution_error: 'notice',
+      query_out_of_memory: 'notice',
       register_as_clash: 'notice',
       register_as_too_large: 'notice',
       non_select_statement: 'notice',
@@ -1445,7 +1549,6 @@ describe('errors', () => {
       'system_catalog_access',
     ],
     ['duckdb_tables()', () => 'SELECT * FROM duckdb_tables()', 'system_catalog_access'],
-    ['an unknown column', (name: string) => `SELECT nope FROM ${name}`, 'invalid_sql'],
     [
       'a cast the data fails',
       (name: string) => `SELECT CAST(ref_area AS INTEGER) AS n FROM ${name}`,
@@ -1571,20 +1674,28 @@ describe('errors', () => {
     },
   );
 
-  it('fails a PIVOT … IN naming an unknown column invalid_sql, not non_select_statement, on both surfaces', async () => {
+  it.each([
+    ['SELECT', (name: string) => `SELECT nope FROM ${name}`],
+    ['PIVOT … IN', (name: string) => `PIVOT ${name} ON nope IN ('x') USING max(value)`],
+  ])('fails a %s naming an unknown column invalid_sql on both surfaces', async (_label, sqlFor) => {
     const { ctx, name } = await staged();
-    const sql = `PIVOT ${name} ON nope IN ('x') USING max(value)`;
-    const error = await failure({ sql }, ctx);
+    const error = await failure({ sql: sqlFor(name) }, ctx);
     expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
     expect(error.data).toMatchObject({
       reason: 'invalid_sql',
-      recovery: { hint: contractRecovery('invalid_sql') },
+      binderMessage: expect.stringContaining('nope'),
     });
 
+    // The boundary replaces a default binder hint with the tool's recovery.
     const result = await runToolContract(dataframeQueryTool, {
-      sql: "PIVOT (SELECT 'x' AS sex, 1 AS value) ON nope IN ('x') USING max(value)",
+      sql: sqlFor("(SELECT 'x' AS sex, 1 AS value)"),
     });
-    expect(result.structuredContent).toMatchObject({ error: { data: { reason: 'invalid_sql' } } });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_sql', recovery: { hint: contractRecovery('invalid_sql') } },
+      },
+    });
     expect(contentText(result)).toContain(`Recovery: ${contractRecovery('invalid_sql')}`);
   });
 

@@ -18,6 +18,6 @@ describe('network tripwire', () => {
   });
 
   it('refuses a raw socket connect', () => {
-    expect(() => net.connect({ host: 'sdmx.ilo.org', port: 443 })).toThrow(NETWORK_BLOCKED);
+    expect(() => net.connect({ host: 'rplumber.ilo.org', port: 443 })).toThrow(NETWORK_BLOCKED);
   });
 });

@@ -1,7 +1,7 @@
 /**
  * @fileoverview Tests for `ilostat_query_indicator` against the recorded catalog
  * and `/data/indicator` CSV bodies (rplumber fetch seam, filtered by the upstream
- * emulator) and the recorded SDMX structures: a multi-dataset header union,
+ * emulator) and dataset dictionaries: a multi-dataset header union,
  * compound notes, an empty value, `best_source` under `all`, every zero-row
  * fragment, the not-applicable-filter and unresolved-unit notices, the `sources` default, blank
  * form-client inputs and period normalization, the row routes (complete, staged
@@ -23,6 +23,7 @@ import {
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it } from 'vitest';
+import { describeIndicatorTool } from '@/mcp-server/tools/definitions/describe-indicator.tool.js';
 import { queryIndicatorTool } from '@/mcp-server/tools/definitions/query-indicator.tool.js';
 import type { DataframeMeta } from '@/services/canvas-bridge/canvas-bridge.js';
 import { disposeIlostatServices } from '@/services/ilostat-services.js';
@@ -43,11 +44,11 @@ import {
   indicatorDataRoute,
   isIndicatorData,
   isRplumber,
+  isStructureRequest,
   memoryCanvas,
   observationCatalogFixture,
   RPLUMBER_ORIGIN,
   retiredDatasetResponse,
-  SDMX_ORIGIN,
   streamedCsv,
   structureRoute,
   tocRow,
@@ -75,15 +76,12 @@ const UNE = 'UNE_DEAP_SEX_AGE_RT_A';
 const UNE_CSV = fixtureText(INDICATOR_CSV.uneDeap);
 /** The LAP_2GDP_NOC_RT_A + UNE_2EAP_SEX_AGE_RT_A capture (KEN, 2020), behind the emulator. */
 const UNION_ROUTE = indicatorDataRoute(fixtureText(INDICATOR_CSV.multiDatasetUnion));
-/**
- * A percent unit as the catalog's ToC row labels it: what a dataset reports when
- * its SDMX structure is unavailable, as for both union indicators, which have no
- * SDMX dataflow in the fixtures.
- */
+/** The catalog's percent unit, independent of metadata availability. */
 const PERCENT_UNIT_FROM_TOC = {
   measure: 'PT',
   measure_label: '%',
   type: 'RT',
+  type_label: 'Rate',
   multiplier: 0,
   multiplier_label: 'units',
 };
@@ -107,7 +105,7 @@ const usaRows = (n: number) =>
 
 /**
  * The recorded catalog with the observation extras, the recorded UNE_DEAP CSV
- * behind the upstream emulator, and the SDMX fixtures. Extra routes win over the
+ * behind the upstream emulator, and dataset dictionaries. Extra routes win over the
  * emulator; `observations` rebuilds the service over the given limits.
  */
 function wire(options: WireOptions = {}) {
@@ -216,7 +214,6 @@ describe('rows', () => {
       projection_rule: 'edition',
       edition: 'Nov. 2025',
     };
-    // neither indicator has an SDMX dataflow in the fixtures, so each unit keeps the catalog's labels
     expect(result.datasets).toEqual([
       {
         dataset_id: 'LAP_2GDP_NOC_RT_A',
@@ -295,15 +292,17 @@ describe('rows', () => {
       notice:
         'classif1 does not apply to LAP_2GDP_NOC_RT_A, which has no classif1 breakdown; its rows are not narrowed by it.',
     });
-    expect(sentParams(wired)).toEqual({
-      id: 'LAP_2GDP_NOC_RT_A+UNE_2EAP_SEX_AGE_RT_A',
+    const common = {
       ref_area: 'KEN',
-      classif1: 'AGE_YTHADULT_YGE15',
       time: '2020',
       best_source: 'yes',
       type: 'code',
       format: '.csv',
-    });
+    };
+    expect(dataUrls(wired).map((url) => Object.fromEntries(upstreamParams(url)))).toEqual([
+      { ...common, id: 'LAP_2GDP_NOC_RT_A' },
+      { ...common, id: 'UNE_2EAP_SEX_AGE_RT_A', classif1: 'AGE_YTHADULT_YGE15' },
+    ]);
   });
 
   it('joins the dataset IDs with a literal + on the wire and returns rows for each, on both surfaces', async () => {
@@ -311,7 +310,6 @@ describe('rows', () => {
     const result = await runToolContract(queryIndicatorTool, {
       dataset_ids: ['LAP_2GDP_NOC_RT_A', 'UNE_2EAP_SEX_AGE_RT_A'],
       ref_areas: ['KEN'],
-      sex: ['SEX_T'],
       time: '2020',
     });
     expect(result.isError).toBeFalsy();
@@ -321,6 +319,8 @@ describe('rows', () => {
     expect(structured.rows.map((row) => [row.dataset_id, row.value])).toEqual([
       ['LAP_2GDP_NOC_RT_A', 36.723],
       ['UNE_2EAP_SEX_AGE_RT_A', 5.613],
+      ['UNE_2EAP_SEX_AGE_RT_A', 4.706],
+      ['UNE_2EAP_SEX_AGE_RT_A', 6.64],
     ]);
     expect(structured.datasets.map((dataset) => dataset.dataset_id)).toEqual([
       'LAP_2GDP_NOC_RT_A',
@@ -368,14 +368,7 @@ describe('rows', () => {
       'C6:1058': 'Nonstandard age group: Excluding age 15',
     });
     expect(result.legend.obs_status).toEqual({ B: 'Break in series' });
-    expect(result.datasets[0]?.unit).toEqual({
-      measure: 'PT',
-      measure_label: 'Percentage',
-      type: 'RT',
-      type_label: 'Rate',
-      multiplier: 0,
-      multiplier_label: 'Units',
-    });
+    expect(result.datasets[0]?.unit).toEqual(PERCENT_UNIT_FROM_TOC);
   });
 
   it('classes rows per source and year: reported, modelled up to the cutoff, projections after it', async () => {
@@ -455,13 +448,31 @@ describe('rows', () => {
 });
 
 describe('unit from the catalog', () => {
-  const STRUCTURE_DOWN = structureRoute('UNE_DEAP_SEX_AGE_RT', () =>
-    Promise.reject(new TypeError('fetch failed')),
-  );
-  const sdmxPaths = (wired: ReturnType<typeof wire>) =>
-    callUrls(wired.http, (request) => new URL(request.url).origin === SDMX_ORIGIN).map(
-      (url) => url.pathname,
-    );
+  it('keeps the unit code and scale for all requested areas when every dataset list fails', async () => {
+    wire({ routes: [STRUCTURE_DOWN] });
+    const contract = await runToolContract(queryIndicatorTool, {
+      dataset_ids: [UNE],
+      ref_areas: ['USA'],
+      time: '2025',
+    });
+    expect(contract.structuredContent).toMatchObject({
+      datasets: [{ unit: { measure: 'PT', multiplier: 0, type: 'RT' } }],
+      summary: { complete: true, areas_without_rows: [] },
+    });
+    expect(contentText(contract)).toContain('PT');
+  });
+
+  it('never requests metadata for a complete read with no missing areas', async () => {
+    const wired = wire();
+    await query({ dataset_ids: [UNE], ref_areas: ['USA'], time: '2025' });
+    expect(
+      callUrls(wired.http).filter(
+        (url) => url.pathname.includes('/dataflow/') || url.pathname === '/metadata/dataset',
+      ),
+    ).toEqual([]);
+  });
+
+  const STRUCTURE_DOWN = structureRoute(UNE, () => Promise.reject(new TypeError('fetch failed')));
 
   /** The observation catalog with the four ToC unit fields removed from `ids`' rows. */
   function withoutUnits(...ids: string[]): CatalogFixture {
@@ -475,26 +486,23 @@ describe('unit from the catalog', () => {
     return fixture;
   }
 
-  it('labels the unit from the structure and sends SDMX no data request', async () => {
+  it('fetches only coverage on a complete result missing one requested area', async () => {
     const wired = wire();
     const { result, enrichment } = await query({
       dataset_ids: [UNE],
-      ref_areas: ['USA'],
+      ref_areas: ['USA', 'JOR'],
       time: '2025',
     });
-    expect(sdmxPaths(wired)).toEqual(['/rest/dataflow/ILO/DF_UNE_DEAP_SEX_AGE_RT/latest']);
-    expect(result.datasets[0]?.unit).toEqual({
-      measure: 'PT',
-      measure_label: 'Percentage',
-      type: 'RT',
-      type_label: 'Rate',
-      multiplier: 0,
-      multiplier_label: 'Units',
-    });
-    expect(enrichment.notice).toBeUndefined();
+    expect(
+      callUrls(wired.http, (request) => isStructureRequest(request)).map((url) =>
+        url.searchParams.get('var'),
+      ),
+    ).toEqual(['ref_area']);
+    expect(result.datasets[0]?.unit).toEqual(PERCENT_UNIT_FROM_TOC);
+    expect(enrichment.notice).toContain('JOR has no');
   });
 
-  it("keeps the catalog's unit when the structure service is down: inline, rendered, and staged", async () => {
+  it("keeps the catalog's unit when metadata is unavailable: inline, rendered, and staged", async () => {
     const canvas = canvasOn();
     wire({ canvas, observations: { previewChars: 3_000 }, routes: [STRUCTURE_DOWN] });
     const ctx = newContext();
@@ -504,7 +512,7 @@ describe('unit from the catalog', () => {
     );
     expect(result.datasets[0]?.unit).toEqual(PERCENT_UNIT_FROM_TOC);
     expect(enrichment.notice ?? '').not.toMatch(/\bunit\b/);
-    expect(render(result)).toContain('Unit: % (PT) · type RT · multiplier 0 (units)');
+    expect(render(result)).toContain('Unit: % (PT) · type Rate (RT) · multiplier 0 (units)');
     const name = result.dataframe?.name ?? '';
     expect(name).toMatch(/^df_/);
     expect(
@@ -525,7 +533,7 @@ describe('unit from the catalog', () => {
         unitMultiplierLabel: 'units',
       }),
     ]);
-    expect(meta?.datasets[0]).not.toHaveProperty('unitTypeLabel');
+    expect(meta?.datasets[0]?.unitTypeLabel).toBe('Rate');
   });
 
   it('names only the datasets whose catalog row lists no unit, without pointing at the label, on both surfaces', async () => {
@@ -536,7 +544,7 @@ describe('unit from the catalog', () => {
     expect(result.datasets.map((dataset) => Boolean(dataset.unit))).toEqual([true, false]);
     // The sentences naming USA, which has no UNE_2EAP rows here, follow the unit sentence.
     const notice =
-      'The ILOSTAT catalog lists no unit for UNE_2EAP_SEX_AGE_RT_A. USA returned no UNE_2EAP_SEX_AGE_RT_A rows for these filters and period. The area list of UNE_2EAP_SEX_AGE_RT_A is unavailable from the ILOSTAT structure service, so no area is marked not_covered.';
+      'The ILOSTAT catalog lists no unit for UNE_2EAP_SEX_AGE_RT_A. USA returned no UNE_2EAP_SEX_AGE_RT_A rows for these filters and period. The area list of UNE_2EAP_SEX_AGE_RT_A is unavailable, so no area is marked not_covered.';
     expect(enrichment.notice).toBe(notice);
     expect(render(result)).toContain('Unit: not resolved');
 
@@ -549,6 +557,131 @@ describe('unit from the catalog', () => {
 });
 
 describe('filters', () => {
+  const gdp = 'LAP_2GDP_NOC_RT_A';
+  const modelled = 'UNE_2EAP_SEX_AGE_RT_A';
+  const splitArgs = {
+    dataset_ids: [modelled, gdp, UNE],
+    sex: ['total'],
+    classif1: ['AGE_YTHADULT_YGE15'],
+    ref_areas: ['ken'],
+  };
+  const mixed = [
+    CSV_HEADER,
+    '"KEN","XA:1909","UNE_2EAP_SEX_AGE_RT","SEX_T","AGE_YTHADULT_YGE15","2020",5.613,',
+    '"KEN","XA:1909","LAP_2GDP_NOC_RT",,,"2020",36.723,',
+    '"KEN","BX:3465","UNE_DEAP_SEX_AGE_RT","SEX_T","AGE_YTHADULT_YGE15","2021",5.585,',
+    '"KEN","BX:3465","UNE_DEAP_SEX_AGE_RT","SEX_T","AGE_YTHADULT_YGE15","2019",5.125,',
+    '',
+  ].join('\n');
+
+  it('pages alternating slot sets as one stream and stages the complete result once', async () => {
+    const canvas = canvasOn();
+    const wired = wire({
+      canvas,
+      routes: [indicatorDataRoute(mixed)],
+      observations: { previewChars: 600 },
+    });
+    const ctx = newContext();
+    const { result } = await query({ ...splitArgs, limit: 2 }, ctx);
+    expect(result.rows.map((row) => row.value)).toEqual([5.613, 36.723]);
+    expect(result).toMatchObject({
+      row_count: 4,
+      next_offset: 2,
+      summary: { complete: true },
+      dataframe: { row_count: 4 },
+    });
+    const name = result.dataframe?.name;
+    if (!name) throw new Error('Expected a staged union');
+    expect(await canvasRows(canvas, ctx, `SELECT value FROM ${name} ORDER BY value`)).toEqual([
+      { value: 5.125 },
+      { value: 5.585 },
+      { value: 5.613 },
+      { value: 36.723 },
+    ]);
+    const last = await query({ ...splitArgs, offset: 2, limit: 2 });
+    expect(last.result.rows.map((row) => row.value)).toEqual([5.585, 5.125]);
+    expect(last.result.next_offset).toBeUndefined();
+    expect(last.result.dataframe).toBeUndefined();
+    expect(dataUrls(wired).map((url) => upstreamParams(url).get('id'))).toEqual([
+      modelled,
+      gdp,
+      UNE,
+    ]);
+  });
+
+  it('shares the ceiling across an empty run and two nonempty ones', async () => {
+    const wired = wire({ routes: [indicatorDataRoute(mixed)], observations: { maxRows: 2 } });
+    const args = { ...splitArgs, dataset_ids: ['EIP_NEET_SEX_RT_A', gdp, UNE] };
+    const page = await query({ ...args, limit: 2 });
+    expect(page.result.rows.map((row) => row.value)).toEqual([36.723, 5.585]);
+    expect(page.result.summary.complete).toBe(false);
+    expect(page.result.dataframe).toBeUndefined();
+    expect(dataUrls(wired)).toHaveLength(3);
+    expect((await failure({ ...args, offset: 1, limit: 2 })).data?.reason).toBe('result_too_large');
+  });
+
+  it('restarts every run in latest-year mode on combined overflow and remembers only the combination', async () => {
+    const fixture = observationCatalogFixture();
+    const row = fixture.indicatorToc.find((record) => record.id === gdp);
+    if (!row) throw new Error('Missing GDP fixture');
+    row['n.records'] = 1;
+    const wired = wire({
+      fixture,
+      routes: [indicatorDataRoute(mixed)],
+      observations: { maxRows: 3 },
+    });
+    const args = { ...splitArgs, latest_only: true };
+    const result = await runToolContract(queryIndicatorTool, args);
+    expect(result.structuredContent).toMatchObject({
+      applied_filters: { latest_mode: 'latest_year' },
+      row_count: 3,
+      rows: [{ value: 5.613 }, { value: 36.723 }, { value: 5.585 }],
+    });
+    expect(contentText(result)).toContain('latest_mode latest_year');
+    expect(contentText(result)).toContain('sex does not apply to LAP_2GDP_NOC_RT_A');
+    const later = await query({ ...args, offset: 1 });
+    expect(later.enrichment.applied_filters).toMatchObject({ latest_mode: 'latest_year' });
+    expect(later.result.rows.map((item) => item.value)).toEqual([36.723, 5.585]);
+    expect(
+      dataUrls(wired).map((url) => [
+        upstreamParams(url).get('id'),
+        url.searchParams.has('latestyear'),
+      ]),
+    ).toEqual([
+      [modelled, false],
+      [gdp, false],
+      [UNE, false],
+      [modelled, true],
+      [gdp, true],
+      [UNE, true],
+    ]);
+    const alone = await query({ ...args, dataset_ids: [modelled] });
+    expect(alone.enrichment.applied_filters).toMatchObject({ latest_mode: 'per_series' });
+  });
+
+  it('groups adjacent matching slots even with different classification types', async () => {
+    const wired = wire({ routes: [indicatorDataRoute(mixed)] });
+    await query({ ...splitArgs, dataset_ids: [UNE, 'UNE_DEAP_SEX_EDU_RT_A', gdp] });
+    expect(
+      dataUrls(wired).map((url) => [
+        upstreamParams(url).get('id'),
+        url.searchParams.has('classif1'),
+      ]),
+    ).toEqual([
+      [`${UNE}+UNE_DEAP_SEX_EDU_RT_A`, true],
+      [gdp, false],
+    ]);
+  });
+
+  it('sizes the unfiltered part even if the user supplied a filter it cannot apply', async () => {
+    const wired = wire({ observations: { maxRows: 2 } });
+    const error = await failure({ dataset_ids: [UNE, gdp], sex: ['SEX_T'] });
+    expect(error.data?.reason).toBe('request_too_broad');
+    expect(error.message).toContain(gdp);
+    expect(error.message).not.toContain(UNE);
+    expect(dataUrls(wired)).toHaveLength(0);
+  });
+
   it('discloses each breakdown filter a requested dataset cannot apply', async () => {
     wire({ routes: [UNION_ROUTE] });
     const { result, enrichment } = await query({
@@ -557,7 +690,7 @@ describe('filters', () => {
       sex: ['SEX_M'],
       classif1: ['AGE_YTHADULT_YGE15'],
     });
-    // upstream passes the dataset without the breakdown through unfiltered
+    // The server omits both filters from the LAP request.
     expect(result.rows.map((row) => [row.dataset_id, row.sex])).toEqual([
       ['LAP_2GDP_NOC_RT_A', undefined],
       ['UNE_2EAP_SEX_AGE_RT_A', 'SEX_M'],
@@ -735,20 +868,13 @@ describe('dataset batch', () => {
       EAP_DWAP,
     ]);
     expect(structured.applied_filters).toMatchObject({ dataset_ids: [UNE, EMP_TEMP, EAP_DWAP] });
-    // each unit from its catalog row; only UNE_DEAP has an SDMX structure here, so the others keep the ToC labels
     expect(structured.datasets.map((dataset) => dataset.unit)).toEqual([
-      {
-        measure: 'PT',
-        measure_label: 'Percentage',
-        type: 'RT',
-        type_label: 'Rate',
-        multiplier: 0,
-        multiplier_label: 'Units',
-      },
+      PERCENT_UNIT_FROM_TOC,
       {
         measure: 'PS',
         measure_label: 'persons',
         type: 'NB',
+        type_label: 'Number',
         multiplier: 3,
         multiplier_label: 'thousands',
       },
@@ -766,7 +892,7 @@ describe('dataset batch', () => {
     expect(text).toContain(`**Remaining dataset IDs (not queried):** ${EMP_DWAP}`);
     expect(text).toContain(notice);
     expect(text).toContain(`**Applied filters:** datasets ${UNE}, ${EMP_TEMP}, ${EAP_DWAP} ·`);
-    expect(text).toContain('Unit: persons (PS) · type NB · multiplier 3 (thousands)');
+    expect(text).toContain('Unit: persons (PS) · type Number (NB) · multiplier 3 (thousands)');
     expect(text).not.toContain('Unit: not resolved');
   });
 
@@ -1636,17 +1762,32 @@ describe('zero rows', () => {
     );
   });
 
+  it('does not promise a code list that describe omits when another dictionary fails', async () => {
+    wire({ routes: [structureRoute(UNE, () => new Response(null, { status: 404 }), 'sex')] });
+    const result = await runToolContract(queryIndicatorTool, {
+      ...USA_TOTAL,
+      classif1: ['EDU_AGGREGATE_TOTAL'],
+      time: '2024',
+    });
+    const description = await runToolContract(describeIndicatorTool, { dataset_id: UNE });
+    expect(description.structuredContent).toMatchObject({ structure_status: 'unavailable' });
+    expect(description.structuredContent).not.toHaveProperty('breakdowns');
+    const notice = `${UNE} does not use EDU_AGGREGATE_TOTAL. The code list of ${UNE} is unavailable, so use of SEX_T was not checked.`;
+    expect(result.structuredContent).toMatchObject({ row_count: 0, notice });
+    expect(contentText(result)).toContain(notice);
+  });
+
   it('names a source under source_selection best, and not under the all it defaults to', async () => {
     wire();
     const best = await query({
       ...USA_TOTAL,
       time: '2024',
-      sources: ['BA:829'],
+      sources: ['AA:1763'],
       source_selection: 'best',
     });
     expect(best.result.row_count).toBe(0);
     expect(best.enrichment.notice).toBe(BEST_SOURCE);
-    const all = await query({ ...USA_TOTAL, time: '2024', sources: ['BA:829'] });
+    const all = await query({ ...USA_TOTAL, time: '2024', sources: ['AA:1763'] });
     expect(all.enrichment.applied_filters).toMatchObject({ source_selection: 'all' });
     expect(all.result.row_count).toBe(0);
     expect(all.enrichment.notice).toBe('The request matched no observations.');
@@ -1668,7 +1809,34 @@ describe('zero rows', () => {
     );
   });
 
-  it('keeps the possible-cause wording for a dataset whose structure is unavailable', async () => {
+  it('checks sources once across the area union and leaves unmapped sources unknown', async () => {
+    const fixture = observationCatalogFixture();
+    fixture.dictionaries.source?.push({ source: 'ZZ:99', 'source.label': 'Unmapped' });
+    wire({ fixture });
+    const args = {
+      dataset_ids: [UNE, 'UNE_2EAP_SEX_AGE_RT_A'],
+      area_group: 'X06',
+      ref_areas: ['JOR'],
+      time: '2024',
+      sources: ['BA:7008', 'BA:829', 'BA:453', 'ZZ:99', 'ba:453'],
+    };
+    const result = await runToolContract(queryIndicatorTool, args);
+    const notice =
+      'BA:829 belongs to ABW, outside the requested areas. BA:453 belongs to USA, outside the requested areas.';
+    expect(result.structuredContent).toMatchObject({
+      row_count: 0,
+      notice: expect.stringContaining(notice),
+    });
+    const content = contentText(result);
+    expect(content).toContain(notice);
+    expect(content.match(/BA:453 belongs/g)).toHaveLength(1);
+    expect(content).not.toContain('BA:7008 belongs');
+    expect(content).not.toContain('ZZ:99 belongs');
+    const all = await query({ dataset_ids: [UNE], sources: ['BA:829'] });
+    expect(all.enrichment.notice).toBe('The request matched no observations.');
+  });
+
+  it('reports unavailable lists without claiming missing coverage or code membership', async () => {
     wire();
     const { result, enrichment } = await query({
       dataset_ids: [UNE, 'UNE_2EAP_SEX_AGE_RT_A'],
@@ -1679,8 +1847,8 @@ describe('zero rows', () => {
     expect(enrichment.notice).toBe(
       [
         `JOR has no ${UNE} data — ilostat_describe_indicator lists the areas it covers.`,
-        'UNE_2EAP_SEX_AGE_RT_A may not use SEX_F — ilostat_describe_indicator UNE_2EAP_SEX_AGE_RT_A lists the codes it uses.',
-        'Some requested areas have no UNE_2EAP_SEX_AGE_RT_A data — ilostat_describe_indicator lists the areas it covers.',
+        'The code list of UNE_2EAP_SEX_AGE_RT_A is unavailable, so use of SEX_F was not checked.',
+        'The area list of UNE_2EAP_SEX_AGE_RT_A is unavailable, so coverage of JOR was not checked.',
       ].join(' '),
     );
   });
@@ -1702,9 +1870,7 @@ describe('zero rows', () => {
 describe('areas without rows', () => {
   const COVERS = 'ilostat_describe_indicator lists the areas it covers.';
   const UNE_2EAP = 'UNE_2EAP_SEX_AGE_RT_A';
-  const STRUCTURE_DOWN = structureRoute('UNE_DEAP_SEX_AGE_RT', () =>
-    Promise.reject(new TypeError('fetch failed')),
-  );
+  const STRUCTURE_DOWN = structureRoute(UNE, () => Promise.reject(new TypeError('fetch failed')));
   /** KEN (6 rows) and USA (3) have 15+ total rows; ABW is in UNE_DEAP's structure area list with none, JOR outside it. */
   const MIXED = {
     dataset_ids: [UNE],
@@ -1767,7 +1933,7 @@ describe('areas without rows', () => {
       ref_areas: ['KEN', 'USA'],
     });
     expect(result.summary.ref_areas).toBe(2);
-    // UNE_2EAP has no SDMX dataflow in the fixtures, so its area list is unavailable
+    // UNE_2EAP has no dataset dictionary in the fixtures.
     expect(result.summary.areas_without_rows).toEqual([
       { dataset_id: UNE, ref_area: 'USA', reason: 'no_rows' },
       { dataset_id: UNE_2EAP, ref_area: 'KEN', reason: 'no_rows' },
@@ -1776,7 +1942,7 @@ describe('areas without rows', () => {
       [
         `USA returned no ${UNE} rows for these filters and period.`,
         `KEN returned no ${UNE_2EAP} rows for these filters and period.`,
-        `The area list of ${UNE_2EAP} is unavailable from the ILOSTAT structure service, so no area is marked not_covered.`,
+        `The area list of ${UNE_2EAP} is unavailable, so no area is marked not_covered.`,
       ].join(' '),
     );
   });
@@ -1810,7 +1976,7 @@ describe('areas without rows', () => {
       members.map((area) => ({ dataset_id: UNE, ref_area: area, reason: 'no_rows' })),
     );
     expect(enrichment.notice).toBe(
-      `${members.slice(0, 10).join(', ')} and 3 more returned no ${UNE} rows for these filters and period. The area list of ${UNE} is unavailable from the ILOSTAT structure service, so no area is marked not_covered.`,
+      `${members.slice(0, 10).join(', ')} and 3 more returned no ${UNE} rows for these filters and period. The area list of ${UNE} is unavailable, so no area is marked not_covered.`,
     );
   });
 
@@ -1917,7 +2083,7 @@ describe('routing', () => {
       note_codes: 'I11:264;R1:3513;R1:2803;T2:85',
       note_labels:
         'Break in series: Methodology revised | Repository: ILO-STATISTICS - Micro data processing | Repository: Annual estimates for 2025 are 11-month averages that exclude October. Data for October 2025 were not collected due to the federal government shutdown | Age coverage - minimum age: 16 years old',
-      unit: 'Percentage',
+      unit: '%',
       unit_multiplier: 0,
       year: 2025,
       subperiod: null,
@@ -1947,7 +2113,7 @@ describe('routing', () => {
           datasetId: UNE,
           label: 'Unemployment rate by sex and age (%)',
           lastUpdate: '2026-09-24T07:10:19',
-          unit: 'Percentage',
+          unit: '%',
         },
       ],
       coverage: { refAreas: 3, periodMin: '1999', periodMax: '2027' },
@@ -2285,6 +2451,7 @@ describe('errors', () => {
       unknown_dataset: 'notice',
       unknown_code: 'notice',
       unknown_area_group: 'notice',
+      bloc_membership_unavailable: 'error',
       aggregates_unavailable: 'notice',
       invalid_period: 'notice',
       request_too_broad: 'notice',
@@ -2628,7 +2795,7 @@ describe('format()', () => {
     for (const line of [
       `## ${UNE} — Unemployment rate by sex and age (%)`,
       'Frequency: annual (A) · Database: Labour Force Statistics (LFS) · Updated 2026-09-24T07:10:19 · Has aggregates: true',
-      'Unit: Percentage (PT) · type Rate (RT) · multiplier 0 (Units)',
+      'Unit: % (PT) · type Rate (RT) · multiplier 0 (units)',
       'Basis rule: ILO modelled rows through 2024 are modelled_estimate, later ones projection (rule catalog_edition, edition Nov. 2025); every other source is reported.',
       '### Observations (4 of 4 rows shown)',
       `#### ${UNE} · USA · SEX_T · AGE_YTHADULT_YGE15 · BA:453`,
@@ -2834,7 +3001,7 @@ describe('contract envelope (runToolContract)', () => {
     for (const fragment of [
       '## LAP_2GDP_NOC_RT_A — Labour income share as a percent of GDP -- ILO modelled estimates, Nov. 2025 (%)',
       '## UNE_2EAP_SEX_AGE_RT_A — Unemployment rate by sex and age -- ILO modelled estimates, Nov. 2025 (%)',
-      'Unit: % (PT) · type RT · multiplier 0 (units)',
+      'Unit: % (PT) · type Rate (RT) · multiplier 0 (units)',
       '#### LAP_2GDP_NOC_RT_A · KEN · XA:1909',
       '#### UNE_2EAP_SEX_AGE_RT_A · KEN · SEX_M · AGE_YTHADULT_YGE15 · XA:1909',
       '- 2020: 36.723 · modelled_estimate',
@@ -2885,9 +3052,10 @@ describe('contract envelope (runToolContract)', () => {
     });
     expect(result.isError).toBeFalsy();
     const notice = [
-      `${UNE} does not use EDU_AGGREGATE_TOTAL — ilostat_describe_indicator ${UNE} lists the codes it uses.`,
+      `${UNE} does not use EDU_AGGREGATE_TOTAL — ilostat_describe_indicator ${UNE} lists the codes it uses when all breakdown lists are available.`,
       `${UNE} covers 1947–2027; widen time_from/time_to or drop time.`,
       `JOR, X02 have no ${UNE} data — ilostat_describe_indicator lists the areas it covers.`,
+      'BA:829 belongs to ABW, outside the requested areas.',
       'source_selection best keeps only the preferred source of each area and period, so a secondary source named in sources returns nothing; use source_selection all.',
     ].join(' ');
     expect(result.structuredContent).toMatchObject({ row_count: 0, notice });

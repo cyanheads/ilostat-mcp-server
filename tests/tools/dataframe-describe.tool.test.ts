@@ -86,7 +86,7 @@ const SHARED_CANVAS_ENV = { MCP_TRANSPORT_TYPE: 'http', MCP_AUTH_MODE: 'none' };
 const UNE_DATASET = {
   dataset_id: UNE,
   label: 'Unemployment rate by sex and age (%)',
-  unit: 'Percentage',
+  unit: '%',
   last_update: '2026-09-24T07:10:19',
 };
 /** The structure fields of the recorded unit, kept beside `unit` in the provenance. */
@@ -95,10 +95,10 @@ const UNE_UNIT = {
   unit_type: 'RT',
   unit_type_label: 'Rate',
   unit_multiplier: 0,
-  unit_multiplier_label: 'Units',
+  unit_multiplier_label: 'units',
 };
 /** The rendered dataset line of a staged `UNE_DEAP_SEX_AGE_RT_A` dataframe. */
-const UNIT_LINE = `- Dataset: ${UNE} — Unemployment rate by sex and age (%) · unit Percentage (PT) · type Rate (RT) · multiplier 0 (Units) · updated 2026-09-24T07:10:19`;
+const UNIT_LINE = `- Dataset: ${UNE} — Unemployment rate by sex and age (%) · unit % (PT) · type Rate (RT) · multiplier 0 (units) · updated 2026-09-24T07:10:19`;
 /** The staged observation columns, as describe reports them. */
 const OBSERVATION_SCHEMA = [
   ...[
@@ -588,7 +588,7 @@ describe('a canvas failure that names a path', () => {
 });
 
 describe('unit provenance', () => {
-  const UNIT_FIELDS = { unit: 'Percentage', ...UNE_UNIT };
+  const UNIT_FIELDS = { unit: '%', ...UNE_UNIT };
   const UNIT_KEYS = Object.keys(UNE_UNIT);
 
   /** Describes `name` on `source`'s tenant, through the output parse the framework applies. */
@@ -659,11 +659,9 @@ describe('unit provenance', () => {
     );
   });
 
-  it("carries the catalog's unit, with no type label, while the structure service is down", async () => {
+  it("carries the catalog's unit and type label when dataset metadata fails", async () => {
     wireCanvas({
-      routes: [
-        structureRoute('UNE_DEAP_SEX_AGE_RT', () => Promise.reject(new TypeError('fetch failed'))),
-      ],
+      routes: [structureRoute(UNE, () => Promise.reject(new TypeError('fetch failed')))],
     });
     const ctx = newContext();
     const { name } = await stageObservations(ctx);
@@ -676,12 +674,11 @@ describe('unit provenance', () => {
       unit: '%',
       unit_measure: 'PT',
       unit_type: 'RT',
+      unit_type_label: 'Rate',
       unit_multiplier: 0,
       unit_multiplier_label: 'units',
     });
-    expect(text).toContain(
-      `- Dataset: ${UNE} — Unemployment rate by sex and age (%) · unit % (PT) · type RT · multiplier 0 (units) · updated 2026-09-24T07:10:19`,
-    );
+    expect(text).toContain(UNIT_LINE);
   });
 
   it('still describes a provenance record written before the unit fields, without them', async () => {
@@ -704,7 +701,7 @@ describe('unit provenance', () => {
     expect(frame?.datasets).toEqual([UNE_DATASET]);
     for (const field of UNIT_KEYS) expect(frame?.datasets[0]).not.toHaveProperty(field);
     expect(text).toContain(
-      `- Dataset: ${UNE} — Unemployment rate by sex and age (%) · unit Percentage · updated 2026-09-24T07:10:19`,
+      `- Dataset: ${UNE} — Unemployment rate by sex and age (%) · unit % · updated 2026-09-24T07:10:19`,
     );
   });
 });
@@ -742,7 +739,7 @@ describe('format()', () => {
     const { result } = await describeFrames(undefined, ctx);
     expect(result.dataframes[0]?.datasets[0]?.label).toBe('Unemployment rate\r\n## injected');
     const text = render(result);
-    expect(text).toContain(`- Dataset: ${UNE} — Unemployment rate ## injected · unit Percentage`);
+    expect(text).toContain(`- Dataset: ${UNE} — Unemployment rate ## injected · unit %`);
     expect(text.split('\n').some((line) => line.startsWith('## injected'))).toBe(false);
   });
 

@@ -1,0 +1,47 @@
+{
+  "UNE_DEAP_SEX_AGE_RT_A": {
+    "ref_area": ["ABW", "KEN", "USA", "X06", "X01"],
+    "sex": ["SEX_T", "SEX_M", "SEX_F", "SEX_O"],
+    "classif1": [
+      "AGE_YTHADULT_YGE15",
+      "AGE_YTHADULT_Y15-64",
+      "AGE_YTHADULT_Y15-24",
+      "AGE_YTHADULT_YGE25",
+      "AGE_AGGREGATE_YGE15",
+      "AGE_AGGREGATE_Y15-24",
+      "AGE_AGGREGATE_Y25-54"
+    ]
+  },
+  "UNE_DEAP_SEX_AGE_RT_Q": {
+    "ref_area": ["KEN", "USA"],
+    "sex": ["SEX_T", "SEX_M", "SEX_F"],
+    "classif1": ["AGE_YTHADULT_YGE15", "AGE_YTHADULT_Y15-24"]
+  },
+  "UNE_DEAP_SEX_AGE_RT_M": {
+    "ref_area": ["USA"],
+    "sex": ["SEX_T", "SEX_M", "SEX_F"],
+    "classif1": ["AGE_YTHADULT_YGE15"]
+  },
+  "LAP_2LID_QTL_RT_A": {
+    "ref_area": ["KEN", "USA", "X01"],
+    "classif1": [
+      "DCL_DECILE_01",
+      "DCL_DECILE_02",
+      "DCL_DECILE_03",
+      "DCL_DECILE_04",
+      "DCL_DECILE_05",
+      "DCL_DECILE_06",
+      "DCL_DECILE_07",
+      "DCL_DECILE_08",
+      "DCL_DECILE_09",
+      "DCL_DECILE_10"
+    ]
+  },
+  "EMP_TEMP_SEX_INS_DSB_NB_A": {
+    "ref_area": ["KEN", "USA"],
+    "sex": ["SEX_T", "SEX_M", "SEX_F", "SEX_O"],
+    "classif1": ["INS_SECTOR_TOTAL", "INS_SECTOR_PUB", "INS_SECTOR_PRI", "INS_SECTOR_X"],
+    "classif2": ["DSB_STATUS_TOTAL", "DSB_STATUS_NODIS", "DSB_STATUS_DIS", "DSB_STATUS_X"]
+  },
+  "SDG_0552_NOC_RT_A": { "ref_area": ["KEN", "USA"] }
+}

@@ -187,7 +187,11 @@ export const dataframeQueryTool = tool('ilostat_dataframe_query', {
     }),
 
   output: z.object({
-    columns: z.array(z.string()).describe('Column names in projection order.'),
+    columns: z
+      .array(z.string())
+      .describe(
+        'Distinct row keys in projection order. Repeated names receive suffixes such as :1. With register_as, the stored names apply.',
+      ),
     row_count: z
       .number()
       .describe(
@@ -284,7 +288,7 @@ export const dataframeQueryTool = tool('ilostat_dataframe_query', {
     {
       reason: 'invalid_sql',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The SELECT fails to prepare: an unknown column or an invalid expression.',
+      when: 'The SELECT fails to prepare or its output names cannot represent every column as a distinct row key.',
       recovery:
         'Check column names and syntax against the schema ilostat_dataframe_describe reports.',
       severity: 'notice',
@@ -296,6 +300,15 @@ export const dataframeQueryTool = tool('ilostat_dataframe_query', {
       when: 'The SELECT prepared but failed on the data.',
       recovery:
         'Use TRY(expression) to return NULL on arithmetic errors such as division by zero, TRY_CAST for failed casts, or filter out the offending rows.',
+      severity: 'notice',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'query_out_of_memory',
+      code: JsonRpcErrorCode.DatabaseError,
+      when: 'The query exceeded the memory available on the shared canvas.',
+      recovery:
+        'Filter rows before aggregating, select fewer columns, or use register_as to aggregate in stages. If other queries were running, retry after they finish.',
       severity: 'notice',
       thrownBy: 'service',
     },

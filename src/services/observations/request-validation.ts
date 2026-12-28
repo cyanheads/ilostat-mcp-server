@@ -9,6 +9,7 @@
  */
 
 import type { Context, TypedFail } from '@cyanheads/mcp-ts-core';
+import { BLOC_CODES } from '@/services/catalog/blocs.js';
 import {
   normalizeAreaCode,
   normalizeCode,
@@ -89,18 +90,25 @@ export function resolveDatasets(
   return [...resolved.values()];
 }
 
-/** The area group `area_group` names; fails `unknown_area_group` for any other code. */
+/** Reject unavailable membership before an empty expansion can request every area. */
 export function resolveAreaGroup(
   snapshot: CatalogSnapshot,
   code: string,
-  ctx: FailingContext<'unknown_area_group'>,
+  ctx: FailingContext<'unknown_area_group' | 'bloc_membership_unavailable'>,
 ): AreaGroup {
   const normalized = normalizeAreaCode(code);
   const group = snapshot.areaGroups.get(normalized);
   if (!group) {
+    if (BLOC_CODES.has(normalized)) {
+      throw ctx.fail(
+        'bloc_membership_unavailable',
+        `ILOSTAT membership for bloc ${normalized} is unavailable.`,
+        { areaGroup: normalized, ...ctx.recoveryFor('bloc_membership_unavailable') },
+      );
+    }
     throw ctx.fail(
       'unknown_area_group',
-      `${inlineText(normalized)} is not X01, an ILO region or subregion, or a World Bank income group.`,
+      `${inlineText(normalized)} is not a supported ILOSTAT area group.`,
       { areaGroup: normalized, ...ctx.recoveryFor('unknown_area_group') },
     );
   }

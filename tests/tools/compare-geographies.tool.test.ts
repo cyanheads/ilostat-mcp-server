@@ -1,13 +1,13 @@
 /**
  * @fileoverview Tests for `ilostat_compare_geographies` against the recorded
  * catalog and `UNE_DEAP_SEX_AGE_RT_A` CSV (rplumber fetch seam, filtered by the
- * upstream emulator) and the recorded SDMX structures: latest mode keeping a
+ * upstream emulator) and dataset dictionaries: latest mode keeping a
  * reported value newer than the cutoff while skipping projections, the request it
  * sends (`timefrom`, never `timeto`), period mode with both periods in one `time`
- * value, change over N years, ties, the three sorts, every missing reason, the
- * comparability flags and notices, the default slice from SDMX, `invalid_slice`
+ * value, change over N years, ties, value and change sorts, every missing reason, the
+ * comparability flags and notices, the default slice from metadata, `invalid_slice`
  * in both variants, `structure_unavailable` and the unit and area-list notices
- * of a partial SDMX failure, staging and paging by limit and offset, every declared error
+ * of a partial metadata failure, staging and paging by limit and offset, every declared error
  * reason, and both consumption paths (`structuredContent` and `content[]`).
  * @module tests/tools/compare-geographies.tool.test
  */
@@ -35,12 +35,11 @@ import {
   indicatorDataRoute,
   isIndicatorData,
   isRplumber,
+  isStructureRequest,
   memoryCanvas,
   observationCatalogFixture,
   RPLUMBER_ORIGIN,
   retiredDatasetResponse,
-  SDMX_ORIGIN,
-  sdmxText,
   structureRoute,
   tocRow,
   tooManyRequests,
@@ -72,13 +71,14 @@ const UPSTREAM_BUSY_RECOVERY =
 const INVALID_SLICE_RECOVERY =
   'Pass sex, classif1, and classif2 only for breakdowns the dataset has, with explicit codes where it has no total; ilostat_describe_indicator lists them.';
 const STRUCTURE_UNAVAILABLE_RECOVERY =
-  "ILOSTAT's structure service could not supply the dataset's total codes; pass an explicit classif1 and classif2 code for each breakdown the dataset has — ilostat_list_reference topic classifications lists them.";
-const UNE_COVERAGE_NOTICE = `The area list of ${UNE} is unavailable from the ILOSTAT structure service, so no missing area is marked not_covered, even one ${UNE} does not cover.`;
-/** UNE_DEAP_SEX_AGE_RT_A's unit as its ToC row labels it, when the structure is unavailable: no type label. */
+  "The dataset's total codes are unavailable. Pass an explicit classif1 and classif2 code for each breakdown the dataset has — ilostat_list_reference topic classifications lists them.";
+const UNE_COVERAGE_NOTICE = `The area list of ${UNE} is unavailable, so no missing area is marked not_covered.`;
+/** UNE_DEAP_SEX_AGE_RT_A's unit, independent of the dataset's code lists. */
 const UNE_UNIT_FROM_TOC = {
   measure: 'PT',
   measure_label: '%',
   type: 'RT',
+  type_label: 'Rate',
   multiplier: 0,
   multiplier_label: 'units',
 };
@@ -105,14 +105,7 @@ const UNE_META = {
   projection_after_year: 2024,
   projection_rule: 'catalog_edition',
   edition: 'Nov. 2025',
-  unit: {
-    measure: 'PT',
-    measure_label: 'Percentage',
-    type: 'RT',
-    type_label: 'Rate',
-    multiplier: 0,
-    multiplier_label: 'Units',
-  },
+  unit: UNE_UNIT_FROM_TOC,
 };
 
 const KEN_2021 = {
@@ -202,10 +195,8 @@ function dataRoute(respond: () => Response | Promise<Response>): FetchMockRoute 
   return { method: 'GET', match: (request) => isIndicatorData(request), respond };
 }
 
-/** The SDMX structure of UNE_DEAP_SEX_AGE_RT made unreachable. */
-const STRUCTURE_DOWN = structureRoute('UNE_DEAP_SEX_AGE_RT', () =>
-  Promise.reject(new TypeError('fetch failed')),
-);
+/** All dataset metadata requests fail. */
+const STRUCTURE_DOWN = structureRoute(UNE, () => Promise.reject(new TypeError('fetch failed')));
 
 function canvasOn(): DataCanvas {
   const canvas = memoryCanvas();
@@ -271,9 +262,9 @@ describe('latest mode', () => {
       rows: [
         { rank: 1, ...KEN_2021 },
         // X01 2025–2027 are projections past the 2024 cutoff, so 2024 is its latest
-        { rank: 2, ...X01_2024 },
+        X01_2024,
         // USA 2025 is reported: the cutoff bounds modelled rows only
-        { rank: 3, ...USA_2025 },
+        { rank: 2, ...USA_2025 },
       ],
       legend: USA_2025_LEGEND,
       missing: [
@@ -553,7 +544,6 @@ describe('period mode', () => {
     expect(result.rows).toEqual([
       // period mode takes the value at the period, a projection included
       {
-        rank: 1,
         ...X01_2024,
         value: 4.869,
         period: '2025',
@@ -568,7 +558,7 @@ describe('period mode', () => {
         },
       },
       {
-        rank: 2,
+        rank: 1,
         ...USA_2025,
         change: {
           from_period: '2023',
@@ -1104,6 +1094,63 @@ describe('change provenance and breaks', () => {
 });
 
 describe('ranking and order', () => {
+  it.each(['change_asc', 'change_desc'])(
+    'requires a baseline for %s before any request',
+    async (sort) => {
+      const wired = wire();
+      const result = await runToolContract(compareGeographiesTool, {
+        dataset_id: UNE,
+        ref_areas: ['KEN'],
+        sort,
+      });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'change_years_required',
+            recovery: { hint: expect.stringContaining('change_years') },
+          },
+        },
+      });
+      expect(contentText(result)).toContain('change_years');
+      expect(wired.http.calls).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ['change_asc', 'X01', 'USA'],
+    ['change_desc', 'USA', 'X01'],
+  ])(
+    'pages the full comparison by %s with a missing baseline last',
+    async (sort, first, second) => {
+      wire();
+      const args = {
+        dataset_id: UNE,
+        ref_areas: ['KEN', 'USA', 'X01'],
+        change_years: 1,
+        sort,
+        limit: 1,
+      };
+      for (const [offset, area] of [first, second, 'KEN'].entries()) {
+        const result = await runToolContract(compareGeographiesTool, { ...args, offset });
+        const output = result.structuredContent as Output;
+        expect(areasOf(output)).toEqual([area]);
+        const row = output.rows[0];
+        if (area === 'X01') expect(row).not.toHaveProperty('rank');
+        else expect(row?.rank).toBe(area === 'KEN' ? 1 : 2);
+        if (area === 'KEN') expect(row).not.toHaveProperty('change');
+        else expect(row?.change?.delta).toBe(area === 'USA' ? 0.26 : -0.013);
+        expect(contentText(result)).toContain(
+          `| ${area === 'X01' ? '—' : area === 'KEN' ? 1 : 2} | ${area} —`,
+        );
+        expect(output.next_offset).toBe(offset === 2 ? undefined : offset + 1);
+      }
+      const end = await runToolContract(compareGeographiesTool, { ...args, offset: 3 });
+      expect(end.structuredContent).toMatchObject({ rows: [], shown: 0, truncated: false });
+      expect(contentText(end)).toContain('past the end');
+    },
+  );
+
   it.each([
     ['value_desc', ['KEN', 'USA', 'X01']],
     ['value_asc', ['X01', 'KEN', 'USA']],
@@ -1117,7 +1164,7 @@ describe('ranking and order', () => {
       expect(Object.fromEntries(result.rows.map((row) => [row.ref_area, row.rank]))).toEqual({
         KEN: 1,
         USA: 1,
-        X01: 3,
+        X01: undefined,
       });
     },
   );
@@ -1174,7 +1221,7 @@ describe('slice', () => {
   it('fails structure_unavailable, an upstream fault, when a defaulted breakdown needs the unreachable structure', async () => {
     const wired = wire({ routes: [STRUCTURE_DOWN] });
     const args = { dataset_id: UNE, ref_areas: ['USA'] };
-    const message = `The total codes of ${UNE} could not be read from the ILOSTAT structure service, so classif1 has no default.`;
+    const message = `The total codes of ${UNE} are unavailable, so classif1 has no default.`;
     const error = await failure(args);
     expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
     expect(error.data).toMatchObject({
@@ -1203,7 +1250,7 @@ describe('slice', () => {
   it('structure_unavailable names every breakdown left without a default', async () => {
     wire({
       routes: [
-        structureRoute('EMP_TEMP_SEX_INS_DSB_NB', () =>
+        structureRoute('EMP_TEMP_SEX_INS_DSB_NB_A', () =>
           Promise.reject(new TypeError('fetch failed')),
         ),
       ],
@@ -1214,11 +1261,11 @@ describe('slice', () => {
       fields: ['classif1', 'classif2'],
     });
     expect(error.message).toBe(
-      'The total codes of EMP_TEMP_SEX_INS_DSB_NB_A could not be read from the ILOSTAT structure service, so classif1 and classif2 have no default.',
+      'The total codes of EMP_TEMP_SEX_INS_DSB_NB_A are unavailable, so classif1 and classif2 have no default.',
     );
   });
 
-  it("compares an explicit slice without the structure service, with the catalog's unit, and says the area coverage is unknown", async () => {
+  it("compares an explicit slice without metadata, with the catalog's unit, and says the area coverage is unknown", async () => {
     wire({ routes: [STRUCTURE_DOWN] });
     const args = { dataset_id: UNE, ref_areas: ['USA', 'JOR'], classif1: 'AGE_YTHADULT_YGE15' };
     const { result, enrichment } = await compare(args);
@@ -1235,7 +1282,7 @@ describe('slice', () => {
     ]);
     const notice = `1 area has no value; see missing. ${UNE_COVERAGE_NOTICE}`;
     expect(enrichment.notice).toBe(notice);
-    expect(render(result)).toContain('Unit: % (PT) · type RT · multiplier 0 (units)');
+    expect(render(result)).toContain('Unit: % (PT) · type Rate (RT) · multiplier 0 (units)');
 
     const contract = await runToolContract(compareGeographiesTool, args);
     expect(contract.isError).toBeFalsy();
@@ -1243,7 +1290,7 @@ describe('slice', () => {
     expect(contentText(contract)).toContain(notice);
   });
 
-  it('stages comparison rows with the catalog unit while the structure service is down', async () => {
+  it('stages comparison rows with the catalog unit while metadata is unavailable', async () => {
     const canvas = canvasOn();
     wire({ canvas, observations: { previewChars: 1_200 }, routes: [STRUCTURE_DOWN] });
     const ctx = newContext();
@@ -1259,25 +1306,67 @@ describe('slice', () => {
     expect(staged.rows).toEqual([{ unit: '%', unit_multiplier: 0 }]);
   });
 
-  it('SDMX refusing every data request (403) changes nothing: unit and area list come whole, and none is sent', async () => {
-    const wired = wire({
-      routes: [
-        {
-          match: (request) => new URL(request.url).pathname.startsWith('/rest/data/'),
-          respond: () => sdmxText('403 - Forbidden: Access is denied.', 403),
-        },
-      ],
+  it.each([undefined, 'AGE_YTHADULT_YGE15'])(
+    'skips coverage when every area has a value with classif1 %s',
+    async (classif1) => {
+      const wired = wire({
+        routes: [structureRoute(UNE, () => tooManyRequests('60'), 'ref_area')],
+      });
+      const result = await runToolContract(compareGeographiesTool, {
+        dataset_id: UNE,
+        ref_areas: ['USA'],
+        classif1,
+      });
+      expect(result.structuredContent).toMatchObject({ rows: [USA_2025], missing: [] });
+      expect(contentText(result)).toContain('4.282');
+      expect(contentText(result)).not.toContain(UNE_COVERAGE_NOTICE);
+      expect(
+        callUrls(wired.http, (request) => isStructureRequest(request, UNE, 'ref_area')),
+      ).toEqual([]);
+    },
+  );
+
+  it('checks coverage when the only candidates are excluded projections', async () => {
+    const wired = wire();
+    const { result } = await compare({
+      dataset_id: UNE,
+      ref_areas: ['X01'],
+      lookback_years: 1,
     });
+    expect(result.missing).toEqual([
+      { ref_area: 'X01', label: 'World', reason: 'no_value_in_window' },
+    ]);
+    expect(
+      callUrls(wired.http, (request) => isStructureRequest(request, UNE, 'ref_area')),
+    ).toHaveLength(1);
+  });
+
+  it('uses only the missing classif1 default and coverage lists, with no unit request', async () => {
+    const wired = wire();
     const args = { dataset_id: UNE, ref_areas: ['USA', 'JOR'] };
     const { result, enrichment } = await compare(args);
     expect(result.dataset).toEqual(UNE_META);
     expect(result.missing).toEqual([{ ref_area: 'JOR', label: 'Jordan', reason: 'not_covered' }]);
     expect(enrichment.notice).toBe('1 area has no value; see missing.');
     expect(
-      callUrls(wired.http, (request) => new URL(request.url).origin === SDMX_ORIGIN).map(
-        (url) => url.pathname,
+      callUrls(wired.http, (request) => isStructureRequest(request)).map((url) =>
+        url.searchParams.get('var'),
       ),
-    ).toEqual(['/rest/dataflow/ILO/DF_UNE_DEAP_SEX_AGE_RT/latest']);
+    ).toEqual(['classif1', 'ref_area']);
+  });
+
+  it('uses the default even when the area dictionary alone fails', async () => {
+    wire({ routes: [structureRoute(UNE, () => Response.json([], { status: 503 }), 'ref_area')] });
+    const result = await runToolContract(compareGeographiesTool, {
+      dataset_id: UNE,
+      ref_areas: ['USA', 'JOR'],
+    });
+    expect(result.structuredContent).toMatchObject({
+      slice: { classif1: 'AGE_YTHADULT_YGE15' },
+      missing: [{ ref_area: 'JOR', reason: 'no_value_in_window' }],
+      notice: expect.stringContaining(UNE_COVERAGE_NOTICE),
+    });
+    expect(contentText(result)).toContain(UNE_COVERAGE_NOTICE);
   });
 
   it('says the catalog lists no unit for a dataset whose ToC row has none, without pointing at the label', async () => {
@@ -1301,7 +1390,7 @@ describe('slice', () => {
 });
 
 describe('routing', () => {
-  it('stages a comparison larger than the preview on its first page; ranks, missing, and comparability cover every area', async () => {
+  it('stages a comparison larger than the preview on its first page; ranks, missing, and comparability cover the full comparison', async () => {
     const canvas = canvasOn();
     // A staged row with its change columns runs to ~800 characters, so the three areas pass this budget
     wire({ canvas, observations: { previewChars: 1_200 } });
@@ -1326,23 +1415,24 @@ describe('routing', () => {
     // areas remain past the page, so truncated is true whether or not the dataframe holds them
     expect(enrichment).toMatchObject({ truncated: true, shown: 1, cap: 1 });
     expect(enrichment.notice).toContain(
-      `Full result staged as ${name} (3 rows) — use ilostat_dataframe_describe to inspect its columns, then ilostat_dataframe_query to analyze it with SQL. Showing areas 1–1 of 3; ranks, missing, and comparability cover every area. Pass next_offset as offset, with the same other arguments, for the next page.`,
+      `Full result staged as ${name} (3 rows) — use ilostat_dataframe_describe to inspect its columns, then ilostat_dataframe_query to analyze it with SQL. Showing areas 1–1 of 3; ranks, missing, and comparability cover the full comparison. Pass next_offset as offset, with the same other arguments, for the next page.`,
     );
 
     // a later page stages nothing
     const later = await compare({ ...args, limit: 1, offset: 1 }, ctx);
-    expect(later.result.rows.map((row) => [row.ref_area, row.rank])).toEqual([['X01', 2]]);
+    expect(areasOf(later.result)).toEqual(['X01']);
+    expect(later.result.rows[0]).not.toHaveProperty('rank');
     expect(later.result.next_offset).toBe(2);
     expect(later.result).not.toHaveProperty('dataframe');
     expect(later.enrichment.notice).toContain(
-      'Showing areas 2–2 of 3; ranks, missing, and comparability cover every area. Pass next_offset as offset, with the same other arguments, for the next page.',
+      'Showing areas 2–2 of 3; ranks, missing, and comparability cover the full comparison. Pass next_offset as offset, with the same other arguments, for the next page.',
     );
     expect(later.enrichment.notice).not.toContain('Full result staged');
 
     const canvasId = await ctx.state.get<string>('canvas-id');
     const instance = await canvas.acquire(canvasId ?? undefined, ctx);
     const staged = await instance.query(
-      `SELECT ref_area, rank, value, basis, source_label, change_from_period, change_delta FROM ${name} ORDER BY rank`,
+      `SELECT ref_area, rank, value, basis, source_label, change_from_period, change_delta FROM ${name} ORDER BY value DESC`,
     );
     expect(staged.rows).toEqual([
       {
@@ -1356,7 +1446,7 @@ describe('routing', () => {
       },
       {
         ref_area: 'X01',
-        rank: 2,
+        rank: null,
         value: 4.883,
         basis: 'modelled_estimate',
         source_label: 'ILO - Modelled Estimates',
@@ -1365,7 +1455,7 @@ describe('routing', () => {
       },
       {
         ref_area: 'USA',
-        rank: 3,
+        rank: 2,
         value: 4.282,
         basis: 'reported',
         source_label: 'LFS - Current Population Survey',
@@ -1378,8 +1468,8 @@ describe('routing', () => {
   });
 
   it.each([
-    ['value_desc', ['KEN', 'X01', 'USA'], [1, 2, 3]],
-    ['value_asc', ['USA', 'X01', 'KEN'], [3, 2, 1]],
+    ['value_desc', ['KEN', 'X01', 'USA'], [1, undefined, 2]],
+    ['value_asc', ['USA', 'X01', 'KEN'], [2, undefined, 1]],
   ] as const)(
     'with dataframes off, pages every area exactly once under %s, ranks, missing, and comparability the same on each page',
     async (sort, order, ranks) => {
@@ -1416,15 +1506,15 @@ describe('routing', () => {
       const [first, second, last] = pages;
       expect(first?.enrichment).toMatchObject({ truncated: true, shown: 1, cap: 1 });
       expect(first?.enrichment.notice).toContain(
-        'Showing areas 1–1 of 3; ranks, missing, and comparability cover every area. Dataframes are off in this deployment, so the comparison is not staged for SQL. Pass next_offset as offset, with the same other arguments, for the next page.',
+        'Showing areas 1–1 of 3; ranks, missing, and comparability cover the full comparison. Dataframes are off in this deployment, so the comparison is not staged for SQL. Pass next_offset as offset, with the same other arguments, for the next page.',
       );
       expect(second?.enrichment.notice).toContain(
-        'Showing areas 2–2 of 3; ranks, missing, and comparability cover every area. Pass next_offset as offset, with the same other arguments, for the next page.',
+        'Showing areas 2–2 of 3; ranks, missing, and comparability cover the full comparison. Pass next_offset as offset, with the same other arguments, for the next page.',
       );
       expect(last?.result).not.toHaveProperty('next_offset');
       expect(last?.enrichment).toMatchObject({ truncated: false, shown: 1 });
       expect(last?.enrichment.notice).toContain(
-        'Showing areas 3–3 of 3; ranks, missing, and comparability cover every area.',
+        'Showing areas 3–3 of 3; ranks, missing, and comparability cover the full comparison.',
       );
       expect(last?.enrichment.notice).not.toContain('next_offset');
     },
@@ -1470,7 +1560,9 @@ describe('errors', () => {
       unknown_dataset: 'notice',
       unknown_code: 'notice',
       unknown_area_group: 'notice',
+      bloc_membership_unavailable: 'error',
       areas_required: 'notice',
+      change_years_required: 'notice',
       aggregates_unavailable: 'notice',
       invalid_slice: 'notice',
       invalid_period: 'notice',
@@ -1618,9 +1710,7 @@ describe('errors', () => {
     const error = await failure({ dataset_id: 'SDG_0552_NOC_RT_A', ref_areas: ['KEN'], sex: 'T' });
     expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
     expect(error.data).toMatchObject({ reason: 'invalid_slice', fields: ['sex'] });
-    expect(callUrls(wired.http, (request) => new URL(request.url).origin === SDMX_ORIGIN)).toEqual(
-      [],
-    );
+    expect(callUrls(wired.http, (request) => isStructureRequest(request))).toEqual([]);
   });
 
   it.each([
@@ -1654,13 +1744,13 @@ describe('format()', () => {
     const lines = render(result).split('\n');
     for (const line of [
       `## ${UNE} — Unemployment rate by sex and age (%)`,
-      'Unit: Percentage (PT) · type Rate (RT) · multiplier 0 (Units)',
+      'Unit: % (PT) · type Rate (RT) · multiplier 0 (units)',
       'Slice: sex SEX_T · classif1 AGE_YTHADULT_YGE15 (defaulted: sex, classif1)',
       'Mode: latest · from 2016 · include_projections: false',
       '| rank | area | value | period | basis | status | source | notes | change |',
       '| 1 | KEN — Kenya (country) | 5.585 | 2021 | reported |  | BX:3465 — HS - Continuous household survey | R1:3513 |  |',
-      '| 2 | X01 — World (aggregate) | 4.883 | 2024 | modelled_estimate |  | XA:8405 — ILO - Modelled Estimates |  |  |',
-      '| 3 | USA — United States of America (country) | 4.282 | 2025 | reported | B | BA:453 — LFS - Current Population Survey | I11:264, R1:3513, R1:2803, T2:85 |  |',
+      '| — | X01 — World (aggregate) | 4.883 | 2024 | modelled_estimate |  | XA:8405 — ILO - Modelled Estimates |  |  |',
+      '| 2 | USA — United States of America (country) | 4.282 | 2025 | reported | B | BA:453 — LFS - Current Population Survey | I11:264, R1:3513, R1:2803, T2:85 |  |',
       '**Status flags:**',
       '- B — Break in series',
       '**Notes:**',
@@ -1782,7 +1872,7 @@ describe('contract envelope (runToolContract)', () => {
     expect(text).not.toContain('next_offset');
     for (const row of structured.rows) {
       expect(text).toContain(
-        `| ${row.rank} | ${row.ref_area} — ${row.label} (${row.kind}) | ${row.value} | ${row.period} | ${row.basis} |`,
+        `| ${row.rank ?? '—'} | ${row.ref_area} — ${row.label} (${row.kind}) | ${row.value} | ${row.period} | ${row.basis} |`,
       );
     }
     for (const fragment of [
@@ -1901,15 +1991,15 @@ describe('contract envelope (runToolContract)', () => {
     expect(structured).toMatchObject({ truncated: true, shown: 2, cap: 2, next_offset: 2 });
     expect(areasOf(structured)).toEqual(['KEN', 'X01']);
     const disclosure =
-      'Showing areas 1–2 of 3; ranks, missing, and comparability cover every area. Dataframes are off in this deployment, so the comparison is not staged for SQL. Pass next_offset as offset, with the same other arguments, for the next page.';
+      'Showing areas 1–2 of 3; ranks, missing, and comparability cover the full comparison. Dataframes are off in this deployment, so the comparison is not staged for SQL. Pass next_offset as offset, with the same other arguments, for the next page.';
     expect(structured.notice).toContain(disclosure);
     const text = contentText(result);
     for (const row of structured.rows) {
       expect(text).toContain(
-        `| ${row.rank} | ${row.ref_area} — ${row.label} (${row.kind}) | ${row.value} | ${row.period} | ${row.basis} |`,
+        `| ${row.rank ?? '—'} | ${row.ref_area} — ${row.label} (${row.kind}) | ${row.value} | ${row.period} | ${row.basis} |`,
       );
     }
-    expect(text).not.toContain('| 3 | USA');
+    expect(text).not.toContain('| 2 | USA');
     expect(text).toContain('**next_offset:** 2');
     expect(text).toContain(disclosure);
   });
@@ -1928,7 +2018,7 @@ describe('contract envelope (runToolContract)', () => {
     expect(name).toMatch(/^df_/);
     expect(structured).toMatchObject({ truncated: true, shown: 2, cap: 2, next_offset: 2 });
     expect(structured.rows).toHaveLength(2);
-    const disclosure = `Full result staged as ${name} (3 rows) — use ilostat_dataframe_describe to inspect its columns, then ilostat_dataframe_query to analyze it with SQL. Showing areas 1–2 of 3; ranks, missing, and comparability cover every area. Pass next_offset as offset, with the same other arguments, for the next page.`;
+    const disclosure = `Full result staged as ${name} (3 rows) — use ilostat_dataframe_describe to inspect its columns, then ilostat_dataframe_query to analyze it with SQL. Showing areas 1–2 of 3; ranks, missing, and comparability cover the full comparison. Pass next_offset as offset, with the same other arguments, for the next page.`;
     expect(structured.notice).toContain(disclosure);
     const text = contentText(result);
     expect(text).toContain(disclosure);

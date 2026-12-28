@@ -81,6 +81,10 @@ describe('topics', () => {
       label: 'Kenya',
       kind: 'country',
       frequencies: ['A', 'Q'],
+      updates: [
+        { frequency: 'A', last_update: '2026-09-16T08:15:42' },
+        { frequency: 'Q', last_update: '2026-09-16T07:49:24' },
+      ],
       data_start: 1969,
       data_end: 2030,
       dataset_count: 1536,
@@ -98,6 +102,7 @@ describe('topics', () => {
       label: 'World',
       kind: 'aggregate',
       frequencies: ['A'],
+      updates: [{ frequency: 'A', last_update: '2026-07-11T07:02:14' }],
       data_start: 1990,
       data_end: 2030,
       dataset_count: 106,
@@ -289,6 +294,28 @@ describe('filter', () => {
 });
 
 describe('codes lookup', () => {
+  it('counts nonblank codes before deduplication and keeps misses in input order across pages', async () => {
+    wireServices();
+    const batch = [' missing ', 'X01', ...Array<string>(97).fill('ken'), 'zzz', ' '];
+    for (const [offset, code] of [
+      [0, 'KEN'],
+      [1, 'X01'],
+    ] as const) {
+      const result = await runToolContract(listReferenceTool, {
+        topic: 'ref_areas',
+        codes: batch,
+        limit: 1,
+        cursor: encodeCursor({ offset, limit: 1 }),
+      });
+      expect(result.structuredContent).toMatchObject({
+        total: 2,
+        entries: [{ code }],
+        not_found: ['MISSING', 'ZZZ'],
+      });
+      expect(contentText(result)).toContain('**Not found:** MISSING, ZZZ');
+    }
+  });
+
   it('looks codes up case-insensitively, normalizing ILO_GEO_ forms, and lists misses', async () => {
     wireServices();
     const { result } = await list({ topic: 'ref_areas', codes: ['usa', 'ILO_GEO_X06', 'zzz'] });
@@ -521,6 +548,33 @@ describe('limit past the page cap', () => {
     return fixture;
   }
 
+  it('pages 1,000 exact codes and reports misses from both ends even past the last page', async () => {
+    wireServices({ fixture: catalogWithClassifications(997) });
+    const ids = Array.from({ length: 997 }, (_, i) => `AGE_TEST_${String(i).padStart(4, '0')}`);
+    const batch = ['bad', ...ids.toReversed(), 'age_test_0001', ' ', 'missing'];
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    for (const size of [400, 400, 197, 0]) {
+      const response = await runToolContract(listReferenceTool, {
+        topic: 'classifications',
+        codes: batch,
+        classification_type: 'AGE',
+        limit: 400,
+        cursor: size ? cursor : encodeCursor({ offset: 997, limit: 400 }),
+      });
+      const output = response.structuredContent as Output;
+      expect(output.total).toBe(997);
+      expect(output.entries).toHaveLength(size);
+      expect(output.not_found).toEqual(['BAD', 'MISSING']);
+      expect(contentText(response)).toContain('**Not found:** BAD, MISSING');
+      if (size === 0) expect(contentText(response)).toContain(pastEndNotice(997));
+      seen.push(...codes(output));
+      cursor = output.next_cursor;
+      expect(Boolean(cursor)).toBe(size === 400);
+    }
+    expect(seen).toEqual(ids);
+  });
+
   it('applies limit 1000 as 500, keeps next_cursor, and names both values on both surfaces', async () => {
     wireServices({ fixture: catalogWithClassifications(600) });
     const result = await runToolContract(listReferenceTool, {
@@ -617,14 +671,26 @@ describe('form-client inputs', () => {
     expect(codes(result).sort()).toEqual(['SEX_F', 'SEX_M', 'SEX_O', 'SEX_T']);
     expect(result.not_found).toBeUndefined();
     expect(enrichment).toEqual({ truncated: false, shown: 4, cap: 50 });
-    expect(http.calls).toHaveLength(15);
+    expect(http.calls).toHaveLength(16);
   });
 
   it('rejects malformed constrained inputs', () => {
     expect(() => listReferenceTool.input.parse({ topic: 'countries' })).toThrow();
-    expect(() =>
-      listReferenceTool.input.parse({ topic: 'ref_areas', codes: Array(101).fill('USA') }),
-    ).toThrow();
+  });
+
+  it('accepts 101 codes but rejects 1,001 repeated codes before lookup', async () => {
+    const args = { topic: 'ref_areas', codes: Array<string>(101).fill('USA') };
+    expect(listReferenceTool.input.safeParse(args).success).toBe(true);
+    const result = await runToolContract(listReferenceTool, {
+      topic: 'ref_areas',
+      codes: Array<string>(1001).fill('USA'),
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        data: { reason: 'invalid_arguments', issues: [{ path: ['codes'], maximum: 1000 }] },
+      },
+    });
+    expect(contentText(result)).toContain('codes: Too big: expected array to have <=1000 items');
   });
 });
 
@@ -656,7 +722,7 @@ describe('errors', () => {
       },
     });
     expect(error.message).toBe('ZZZ is not an ILOSTAT reference area.');
-    expect(http.calls).toHaveLength(15);
+    expect(http.calls).toHaveLength(16);
   });
 
   it('a malformed ref_area (CR/LF) fails the schema as invalid_arguments, before any request', async () => {
@@ -805,6 +871,26 @@ describe('format()', () => {
 });
 
 describe('contract envelope (runToolContract)', () => {
+  it('orders update pairs by frequency and omits them when coverage is unknown', async () => {
+    const fixture = loadCatalogFixture();
+    fixture.refAreaToc.reverse();
+    wireServices({ fixture });
+    const result = await runToolContract(listReferenceTool, {
+      topic: 'ref_areas',
+      codes: ['USA', 'ANT'],
+    });
+    const [ant, usa] = (result.structuredContent as Output).entries;
+    expect(ant).not.toHaveProperty('updates');
+    expect(usa?.updates).toEqual([
+      { frequency: 'A', last_update: '2026-09-16T07:30:24' },
+      { frequency: 'Q', last_update: '2026-09-16T07:58:23' },
+      { frequency: 'M', last_update: '2026-09-20T07:29:34' },
+    ]);
+    expect(contentText(result)).toContain(
+      'updated A 2026-09-16T07:30:24 · Q 2026-09-16T07:58:23 · M 2026-09-20T07:29:34',
+    );
+  });
+
   it('zero-result page: validates the enrichment and carries the notice on both surfaces', async () => {
     wireServices();
     const result = await runToolContract(listReferenceTool, {

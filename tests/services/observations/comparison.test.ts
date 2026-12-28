@@ -15,6 +15,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { CatalogService } from '@/services/catalog/catalog-service.js';
 import type { CatalogSnapshot } from '@/services/catalog/types.js';
 import {
+  applyCoverage,
   type Candidate,
   type Change,
   COMPARISON_COLUMNS,
@@ -129,14 +130,20 @@ const raw = (
 /** The status `B` and `I11:264` note upstream sets together on a break year. */
 const BREAK = { obsStatus: 'B', notes: ['I11:264', 'R1:3513'] };
 
-function compare(overrides: Partial<CompareInput> & Pick<CompareInput, 'areas' | 'candidates'>) {
-  return compareAreas({
+function compare({
+  coveredAreas,
+  ...overrides
+}: Partial<CompareInput> &
+  Pick<CompareInput, 'areas' | 'candidates'> & { coveredAreas?: ReadonlySet<string> }) {
+  const result = compareAreas({
     decode,
     // FIXED_NOW's 2026 less the default 10-year lookback
     mode: { kind: 'latest', includeProjections: false, fromYear: 2016 },
     sort: 'value_desc',
     ...overrides,
   });
+  if (coveredAreas) applyCoverage(result.missing, coveredAreas);
+  return result;
 }
 
 /** A change's period, value, and delta. */
@@ -175,8 +182,8 @@ describe('latest mode', () => {
     });
     expect(summary(result)).toEqual([
       { rank: 1, area: 'KEN', period: '2021', value: 5.585, basis: 'reported' },
-      { rank: 2, area: 'X01', period: '2024', value: 4.883, basis: 'modelled_estimate' },
-      { rank: 3, area: 'USA', period: '2025', value: 4.282, basis: 'reported' },
+      { rank: null, area: 'X01', period: '2024', value: 4.883, basis: 'modelled_estimate' },
+      { rank: 2, area: 'USA', period: '2025', value: 4.282, basis: 'reported' },
     ]);
     expect(result.missing).toEqual([
       { refArea: 'ABW', reason: 'no_value_in_window' },
@@ -253,7 +260,7 @@ describe('period mode', () => {
     });
     expect(summary(result)).toEqual([
       {
-        rank: 1,
+        rank: null,
         area: 'X01',
         period: '2025',
         value: 4.869,
@@ -261,7 +268,7 @@ describe('period mode', () => {
         change: { fromPeriod: '2023', fromValue: 4.896, delta: -0.027 },
       },
       {
-        rank: 2,
+        rank: 1,
         area: 'USA',
         period: '2025',
         value: 4.282,
@@ -490,6 +497,57 @@ describe('missing reasons', () => {
 });
 
 describe('ranking and sorting', () => {
+  it.each([
+    ['change_asc', ['USA', 'ABW', 'KEN', 'X01', 'JOR', 'X06']],
+    ['change_desc', ['X01', 'ABW', 'KEN', 'USA', 'JOR', 'X06']],
+  ] as const)('orders deltas under %s without changing country ranks', (sort, order) => {
+    const rows = [
+      raw('X06', '2024', 12),
+      raw('JOR', '2024', 5),
+      raw('X01', '2024', 10),
+      raw('X01', '2023', 2),
+      raw('KEN', '2024', 7),
+      raw('KEN', '2023', 7),
+      raw('ABW', '2024', 5),
+      raw('ABW', '2023', 5),
+      raw('USA', '2024', 3),
+      raw('USA', '2023', 6),
+    ];
+    for (const sequence of [rows, rows.toReversed()]) {
+      const result = compare({
+        areas: ['X06', 'USA', 'X01', 'KEN', 'JOR', 'ABW'],
+        candidates: candidatesOf(sequence),
+        changeYears: 1,
+        sort,
+      });
+      expect(result.entries.map(({ row }) => row.ref_area)).toEqual(order);
+      expect(
+        Object.fromEntries(
+          result.entries.map((entry) => [entry.row.ref_area, toComparisonRow(entry).rank]),
+        ),
+      ).toEqual({
+        KEN: 1,
+        ABW: 2,
+        JOR: 2,
+        USA: 4,
+        X01: null,
+        X06: null,
+      });
+    }
+  });
+
+  it('ranks aggregates when the requested country has no value', () => {
+    const result = compare({
+      areas: ['KEN', 'X06', 'X01'],
+      candidates: candidatesOf([raw('X01', '2024', 5), raw('X06', '2024', 6)]),
+      sort: 'ref_area',
+    });
+    expect(result.entries.map(({ row, rank }) => [row.ref_area, rank])).toEqual([
+      ['X01', 2],
+      ['X06', 1],
+    ]);
+  });
+
   const tied = () =>
     candidatesOf([
       raw('KEN', '2024', 5),

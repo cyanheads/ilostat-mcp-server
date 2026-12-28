@@ -1,6 +1,7 @@
 /**
  * @fileoverview The in-memory ILOSTAT catalog: both tables of contents and 13
- * dictionaries, loaded without blocking startup and refreshed on a timer.
+ * dictionaries plus optional bloc membership, loaded without blocking startup
+ * and refreshed on a timer.
  * Readiness is single-flight — concurrent callers share one load — and a tool waits
  * for it at most `readyTimeoutMs` before failing `catalog_unavailable` while the
  * load carries on in the background. A failed initial load is retried by the next
@@ -10,7 +11,7 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { type McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { logger, requestContextService, withExtra } from '@cyanheads/mcp-ts-core/utils';
 import { type ProjectionCutoff, projectionCutoff } from '@/services/basis/basis.js';
 import type { RplumberClient } from '@/services/rplumber/rplumber-client.js';
@@ -21,11 +22,15 @@ import {
 } from '@/services/rplumber/types.js';
 import type { UpstreamScope } from '@/services/upstream/upstream-http.js';
 import { WAIT_TIMEOUT, waitFor } from '@/services/wait.js';
+import { withBlocs } from './blocs.js';
 import { buildSnapshot, catalogSignature } from './snapshot.js';
 import type { CatalogSnapshot, Indicator } from './types.js';
 
 /** Minimum spacing between load attempts while no snapshot has loaded. */
 const RETRY_SPACING_MS = 15_000;
+
+/** Queueing, retries and body together, inside the initial readiness deadline. */
+const MEMBERSHIP_TIMEOUT_MS = 4_000;
 
 export interface CatalogServiceOptions {
   now?: () => Date;
@@ -116,10 +121,10 @@ export class CatalogService {
   }
 
   /**
-   * Re-checks both tables of contents; when a dataset was added, removed, or
-   * updated, re-fetches the dictionaries and swaps in a new snapshot. With no
-   * snapshot yet, runs (or joins) a full load. Rejects on failure, leaving the
-   * current snapshot in place.
+   * Re-checks both tables of contents and reloads dictionaries when either
+   * changes. Membership has no change signal and is read every time. With no
+   * snapshot yet, runs (or joins) a full load. A failure of a required source
+   * leaves the current snapshot in place.
    */
   refresh(): Promise<void> {
     this.refreshing ??= this.runRefresh().finally(() => {
@@ -141,11 +146,14 @@ export class CatalogService {
     ]);
     const checkedAt = this.now().toISOString();
     if (catalogSignature(indicatorToc, refAreaToc) === current.signature) {
-      this.snapshot = { ...current, asOf: checkedAt };
+      this.snapshot = await this.loadBlocs({ ...current, asOf: checkedAt }, scope);
       return;
     }
     const dictionaries = await this.loadDictionaries(scope);
-    this.snapshot = buildSnapshot({ indicatorToc, refAreaToc, dictionaries }, checkedAt);
+    this.snapshot = await this.loadBlocs(
+      buildSnapshot({ indicatorToc, refAreaToc, dictionaries }, checkedAt),
+      scope,
+    );
     logger.info(
       'ILOSTAT catalog refreshed',
       withExtra(scope, {
@@ -203,12 +211,42 @@ export class CatalogService {
   }
 
   private async load(scope: UpstreamScope): Promise<CatalogSnapshot> {
+    const deadline = Date.now() + this.readyTimeoutMs;
     const [indicatorToc, refAreaToc, dictionaries] = await Promise.all([
       this.options.rplumber.getIndicatorToc(scope),
       this.options.rplumber.getRefAreaToc(scope),
       this.loadDictionaries(scope),
     ]);
-    return buildSnapshot({ indicatorToc, refAreaToc, dictionaries }, this.now().toISOString());
+    const snapshot = buildSnapshot(
+      { indicatorToc, refAreaToc, dictionaries },
+      this.now().toISOString(),
+    );
+    // Leave time for the caller's readiness timer even when the mandatory load ran slowly.
+    return this.loadBlocs(snapshot, scope, deadline - Date.now() - 100);
+  }
+
+  /** Fetch last so a slow region file or a cooldown cannot delay the required requests. */
+  private async loadBlocs(
+    snapshot: CatalogSnapshot,
+    scope: UpstreamScope,
+    remainingMs = MEMBERSHIP_TIMEOUT_MS,
+  ): Promise<CatalogSnapshot> {
+    if (remainingMs <= 0) return snapshot;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([this.lifetime.signal, controller.signal]);
+    let regions: Map<string, Set<string>> | undefined;
+    try {
+      regions = await waitFor(this.options.rplumber.getRegionMembership({ ...scope, signal }), {
+        signal,
+        timeoutMs: Math.min(MEMBERSHIP_TIMEOUT_MS, remainingMs),
+      });
+    } catch (error) {
+      this.lifetime.signal.throwIfAborted();
+      if (error !== WAIT_TIMEOUT && !(error instanceof McpError)) throw error;
+    } finally {
+      controller.abort();
+    }
+    return withBlocs(snapshot, regions);
   }
 
   private async loadDictionaries(

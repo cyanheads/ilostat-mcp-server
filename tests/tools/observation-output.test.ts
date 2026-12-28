@@ -25,7 +25,7 @@ describe('renderUnit', () => {
       'Percentage (PT) · type Rate (RT) · multiplier 0 (Units)',
     ],
     [
-      'no type label, as from the catalog while the structure service is down',
+      'no type label, as in older staged results',
       { measure: 'PT', measure_label: '%', type: 'RT', multiplier: 0, multiplier_label: 'units' },
       '% (PT) · type RT · multiplier 0 (units)',
     ],

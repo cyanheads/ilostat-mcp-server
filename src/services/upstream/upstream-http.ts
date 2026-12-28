@@ -1,12 +1,11 @@
 /**
- * @fileoverview Paced, retried GET against one ILOSTAT host. Both upstream clients
- * build on it: one pacer per host (retry outside, pacer inside), a per-attempt
+ * @fileoverview Paced, retried GET against ILOSTAT. One pacer for catalog,
+ * metadata and data requests (retry outside, pacer inside), a per-attempt
  * header timeout plus a body stall timeout, and the busy mapping — an HTTP 429 or a
- * Cloudflare challenge page throws `upstream_busy` inside the pacer task, which is
- * what closes the pacer's cooldown gate, and a pacer shed is rewrapped as the same
- * reason. The wait it reports is never below 1 s, and after a 429 or challenge it
- * is never shorter than the cooldown the pacer then applies. Some non-2xx
- * statuses are results on these hosts, so each request names
+ * Cloudflare challenge closes the pacer's cooldown gate. Both these and pacer
+ * sheds surface as `upstream_busy` with the longer of the server's requested
+ * wait and the remaining cooldown, rounded up to whole seconds. Some non-2xx
+ * statuses are results, so each request names
  * the statuses whose body it interprets; every other status is an error, unless
  * the request maps it to a domain error first. A buffered request reads and
  * interprets the whole body inside each retry attempt; a streamed request retries
@@ -20,7 +19,13 @@
  * @module services/upstream/upstream-http
  */
 
-import { McpError, rateLimited, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
+import {
+  JsonRpcErrorCode,
+  McpError,
+  rateLimited,
+  serviceUnavailable,
+  timeout,
+} from '@cyanheads/mcp-ts-core/errors';
 import {
   createPacer,
   defaultIsTransient,
@@ -63,7 +68,7 @@ export interface RetryPolicy {
   maxRetries: number;
 }
 
-/** Constructor options shared by both upstream clients — the test seam for every timer and the network. */
+/** Inject the transport, pacing and timeouts at the ILOSTAT client boundary. */
 export interface UpstreamClientOptions {
   fetch?: FetchFn;
   pacing?: PacingOptions;
@@ -146,21 +151,12 @@ export function isUpstreamBusy(error: unknown): boolean {
   return error instanceof McpError && error.data?.reason === UPSTREAM_BUSY_REASON;
 }
 
-function isPacerShed(error: unknown): error is McpError {
-  return error instanceof McpError && error.data?.reason === 'pacer_shed';
-}
-
-/**
- * The throttling failure. A known wait is reported as at least 1 s: a pacer shed
- * while every slot is in flight carries `retryAfter: 0`, since the pacer's wait
- * projection does not model `maxConcurrent`, and "retry in about 0 s" invites an
- * immediate retry that sheds again.
- */
+/** A wait of zero invites a retry before the next slot opens. */
 function upstreamBusy(
   service: string,
   waitSeconds: number | undefined,
   scope: UpstreamScope,
-  cause?: unknown,
+  cause: McpError,
 ): McpError {
   const retryAfter = waitSeconds === undefined ? undefined : Math.max(1, waitSeconds);
   return rateLimited(
@@ -171,15 +167,8 @@ function upstreamBusy(
       ...(retryAfter === undefined ? {} : { retryAfter }),
       ...scope.recoveryFor?.(UPSTREAM_BUSY_REASON),
     },
-    cause === undefined ? undefined : { cause },
+    { cause },
   );
-}
-
-/** `Retry-After` as whole seconds, when the upstream sent the delta-seconds form. */
-function retryAfterSeconds(response: Response): number | undefined {
-  const header = response.headers.get('retry-after')?.trim();
-  if (!header || !/^\d+$/.test(header)) return;
-  return Number(header);
 }
 
 type ReadResult = Awaited<ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']>>;
@@ -297,11 +286,6 @@ async function readBodyText(
 
 /** Paced, retried HTTP client for one upstream host. */
 export class UpstreamHttp {
-  /**
-   * Busy answers since the last request that succeeded — the count the pacer
-   * doubles its cooldown by, mirrored here because the pacer does not expose it.
-   */
-  private consecutiveBusy = 0;
   private readonly fetchImpl: FetchFn;
   private readonly pacer: Pacer;
   private readonly pacing: PacingOptions;
@@ -338,7 +322,7 @@ export class UpstreamHttp {
     return withRetry(
       async (attempt) => {
         const exchange = await this.paced(request, scope, attempt.signal, async (signal) => {
-          const response = await this.send(request, signal, scope);
+          const response = await this.send(request, signal);
           return {
             status: response.status,
             body: await readBodyText(response.body, this.bodyLimits(request), this.service, signal),
@@ -363,7 +347,7 @@ export class UpstreamHttp {
     const response = await withRetry(
       (attempt) =>
         this.paced(request, scope, attempt.signal, (pacerSignal) =>
-          this.send(request, AbortSignal.any([pacerSignal, signal]), scope),
+          this.send(request, AbortSignal.any([pacerSignal, signal])),
         ),
       this.retryOptions(request, scope),
     );
@@ -405,23 +389,27 @@ export class UpstreamHttp {
     task: (signal: AbortSignal) => Promise<T>,
   ): Promise<T> {
     try {
-      const value = await this.pacer.run(task, {
+      return await this.pacer.run(task, {
         signal,
         ...(request.bounded ? { maxWaitMs: this.pacing.maxWaitMs } : {}),
       });
-      this.consecutiveBusy = 0;
-      return value;
     } catch (error) {
-      if (isPacerShed(error)) {
-        const retryAfter = error.data?.retryAfter;
-        throw upstreamBusy(
-          this.service,
-          typeof retryAfter === 'number' ? retryAfter : undefined,
-          scope,
-          error,
-        );
-      }
-      throw error;
+      if (
+        signal.aborted ||
+        !(error instanceof McpError) ||
+        error.code !== JsonRpcErrorCode.RateLimited
+      )
+        throw error;
+      // A concurrent 429 can close the same gate for longer than this response requested.
+      const retryAfter = error.data?.retryAfter;
+      const wait = typeof retryAfter === 'number' ? retryAfter : undefined;
+      const cooldown = Math.ceil(this.pacer.cooldown.remainingMs / 1000);
+      throw upstreamBusy(
+        this.service,
+        cooldown ? Math.max(wait ?? 0, cooldown) : wait,
+        scope,
+        error,
+      );
     }
   }
 
@@ -429,18 +417,13 @@ export class UpstreamHttp {
    * One attempt inside the pacer: fetch, busy check, status check. Returns the
    * response with its body unread when the status is accepted.
    */
-  private async send(
-    request: RequestBase,
-    attemptSignal: AbortSignal,
-    scope: UpstreamScope,
-  ): Promise<Response> {
+  private async send(request: RequestBase, attemptSignal: AbortSignal): Promise<Response> {
     const headerClock = new AbortController();
     const timer = setTimeout(() => headerClock.abort(), this.timeouts.headersMs);
     let response: Response;
     try {
       response = await this.fetchImpl(request.url, {
-        // Node's fetch sends `Accept-Language: *` unless told otherwise, and the SDMX
-        // host answers that with HTTP 500 (`languageTag1`); the server is English-only.
+        // Request English consistently across the catalog and dataset dictionaries.
         headers: {
           Accept: request.accept,
           'Accept-Language': 'en',
@@ -469,13 +452,9 @@ export class UpstreamHttp {
     const challenged =
       response.headers.get('cf-mitigated') === 'challenge' ||
       (accepted && contentType.includes('text/html'));
-    if (response.status === 429 || challenged) {
-      await response.body?.cancel().catch(() => undefined);
-      this.consecutiveBusy++;
-      throw upstreamBusy(this.service, this.busyWaitSeconds(retryAfterSeconds(response)), scope);
-    }
-    if (!accepted) {
-      if (request.rejectStatus) {
+    const busy = response.status === 429 || challenged;
+    if (busy || !accepted) {
+      if (!busy && request.rejectStatus) {
         const body = await readBodyText(
           response.body,
           { ...this.bodyLimits(request), maxBytes: ERROR_BODY_MAX_BYTES, overflow: 'truncate' },
@@ -488,23 +467,11 @@ export class UpstreamHttp {
       const error = await httpErrorFromResponse(response, {
         service: this.service,
         captureBody: false,
+        ...(busy ? { codeOverride: () => JsonRpcErrorCode.RateLimited } : {}),
       });
       await response.body?.cancel().catch(() => undefined);
       throw error;
     }
     return response;
-  }
-
-  /**
-   * The wait to report for the current run of busy answers: the upstream's
-   * `Retry-After`, raised to the cooldown the pacer closes its gate for once this
-   * answer reaches it — `min(baseMs · 2^(n−1), maxMs)` for the n-th in a row.
-   * The pacer also honours the reported value, so the gate never outlasts it.
-   */
-  private busyWaitSeconds(upstreamSeconds: number | undefined): number | undefined {
-    const cooldown = this.pacing.cooldown;
-    if (!cooldown) return upstreamSeconds;
-    const gateMs = Math.min(cooldown.baseMs * 2 ** (this.consecutiveBusy - 1), cooldown.maxMs);
-    return Math.max(upstreamSeconds ?? 0, Math.ceil(gateMs / 1000));
   }
 }

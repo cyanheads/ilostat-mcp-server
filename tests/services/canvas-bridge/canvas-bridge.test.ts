@@ -685,11 +685,33 @@ describe('routeRows when the canvas fails', () => {
     const bridge = newBridge(
       tracked(faultyCanvas({ at: 'acquire', error: new Error('engine failed to start') })),
     );
-    const outcome = await route(bridge, newContext(), rowSource(5).rows, {
+    const ctx = newContext();
+    const outcome = await route(bridge, ctx, rowSource(5).rows, {
       limit: 5,
       previewChars: 5 * ROW_CHARS,
     });
     expect(outcome).toEqual({ kind: 'page', rows: rowsFrom(0, 5), ended: true });
+    expect(warnings(ctx)).toEqual([]);
+  });
+
+  it('returns the requested page past the preview when the tenant has no free canvas', async () => {
+    const error = new McpError(JsonRpcErrorCode.ServiceUnavailable, 'No free canvas', {
+      reason: 'canvas_capacity_exhausted',
+    });
+    const bridge = newBridge(tracked(faultyCanvas({ at: 'acquire', error })));
+    const source = rowSource(500);
+    const outcome = await route(bridge, newContext(), source.rows, {
+      limit: 4,
+      previewChars: ROW_CHARS,
+    });
+    expect(outcome).toEqual({
+      kind: 'page',
+      cause: 'canvas_failed',
+      rows: rowsFrom(0, 4),
+      nextOffset: 4,
+      ended: false,
+    });
+    expect(source.state).toEqual({ pulled: 5, closed: true });
   });
 
   it('falls back to the page and drops the table when recording provenance fails', async () => {
@@ -1774,7 +1796,7 @@ describe('a failed staging, as the producers disclose it', () => {
       rows: unknown[];
     };
     const notice =
-      'Showing areas 1–3 of 3; ranks, missing, and comparability cover every area. Staging the full comparison as a dataframe failed; call again with offset 0 to retry it.';
+      'Showing areas 1–3 of 3; ranks, missing, and comparability cover the full comparison. Staging the full comparison as a dataframe failed; call again with offset 0 to retry it.';
     expect(structured.rows).toHaveLength(3);
     expect(structured).toMatchObject({ truncated: false, shown: 3, cap: 50 });
     expect(structured).not.toHaveProperty('next_offset');

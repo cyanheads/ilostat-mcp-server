@@ -4,9 +4,9 @@
  * coverage, the sex and breakdown codes it uses (totals marked), covered areas,
  * aggregates, and how its observations are classed as reported, modelled, or
  * projected. Catalog metadata, the unit included, comes from memory; breakdown
- * codes, default slice, areas, and the unit's labels from the cached SDMX
- * structure, which degrades to `structure_status: 'unavailable'` rather than
- * failing the call. A breakdown lists only the SDMX codes
+ * codes, default slice and areas come from dataset dictionaries. A missing
+ * dictionary degrades to `structure_status: 'unavailable'` without failing
+ * the call. A breakdown lists only the codes
  * `ilostat_query_indicator` accepts in that slot.
  * @module mcp-server/tools/definitions/describe-indicator
  */
@@ -22,12 +22,16 @@ import {
 } from '@/mcp-server/tools/tool-helpers.js';
 import { ATTRIBUTION } from '@/services/attribution.js';
 import { MODELLED_SOURCE_LABEL } from '@/services/basis/basis.js';
-import { normalizeDatasetId } from '@/services/catalog/codes.js';
+import {
+  breakdownsOf,
+  classificationTypeOf,
+  normalizeDatasetId,
+} from '@/services/catalog/codes.js';
 import { inlineText } from '@/services/catalog/text.js';
 import type { CatalogSnapshot } from '@/services/catalog/types.js';
 import { getIlostatServices } from '@/services/ilostat-services.js';
 import { classificationInSlot } from '@/services/observations/request-validation.js';
-import { type BreakdownDimension, labelUnit } from '@/services/structure/sdmx-structure.js';
+import { defaultClassification, isTotal } from '@/services/structure/dataset-totals.js';
 
 const RELATED_LIMIT = 20;
 const AREAS_PER_LINE = 20;
@@ -40,7 +44,7 @@ const AREAS_PER_LINE = 20;
 const JOINED_IDS_PATTERN = /^[A-Z0-9_]+( *[+,] *[A-Z0-9_]+)*$/;
 
 const STRUCTURE_NOTICE =
-  'Breakdown codes are unavailable from the ILOSTAT structure service; ilostat_list_reference topic classifications lists every breakdown code.';
+  'Dataset breakdowns or coverage are unavailable. Use ilostat_list_reference topic classifications for the global list of breakdown codes.';
 
 const CodeLabelSchema = (what: string) =>
   z
@@ -66,7 +70,7 @@ const BreakdownSchema = (slot: string) =>
             .describe('One breakdown code.'),
         )
         .describe(
-          `Codes ILOSTAT's structure service lists for this breakdown that ilostat_query_indicator accepts as ${slot}; classification group headers excluded. The list covers every frequency of the indicator, so a code may have no rows in one dataset.`,
+          `Codes used at the selected frequency that ilostat_query_indicator accepts as ${slot}.`,
         ),
     })
     .describe(`The ${slot} breakdown.`);
@@ -74,7 +78,7 @@ const BreakdownSchema = (slot: string) =>
 export const describeIndicatorTool = tool('ilostat_describe_indicator', {
   title: 'Describe an ILOSTAT dataset',
   description:
-    'Explain one ILOSTAT dataset before comparing numbers: its definition, unit and multiplier, frequency variants and coverage, the sex and breakdown codes in use across its frequencies (the total code of each breakdown marked), the reference areas it covers, whether it carries World/regional/income-group aggregates, and how its observations are classed as reported, modelled, or projected. Accepts a dataset ID (UNE_DEAP_SEX_AGE_RT_A) or a bare indicator code (UNE_DEAP_SEX_AGE_RT), which describes every frequency. An unknown code returns found: false with guidance.',
+    'Explain one ILOSTAT dataset before comparing numbers. Lists its definition, unit and multiplier, frequency variants, sex and breakdown codes (totals marked), covered areas, aggregate availability and how observations are classed as reported, modelled or projected. A dataset ID (UNE_DEAP_SEX_AGE_RT_A) selects the codes, default slice and areas for that frequency. A bare indicator code (UNE_DEAP_SEX_AGE_RT) uses the first available frequency in annual, quarterly, monthly order. An unknown code returns found: false with guidance.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -132,7 +136,7 @@ export const describeIndicatorTool = tool('ilostat_describe_indicator', {
       })
       .optional()
       .describe(
-        "Breakdown codes in use, from ILOSTAT's structure service; absent when structure_status is unavailable.",
+        'Breakdown codes the selected dataset uses, absent when a required list is unavailable.',
       ),
     default_slice: z
       .object({
@@ -142,7 +146,7 @@ export const describeIndicatorTool = tool('ilostat_describe_indicator', {
       })
       .optional()
       .describe(
-        "The dataset's total codes from its default view — the slice ilostat_compare_geographies uses when sex, classif1, or classif2 is omitted; a breakdown with no total (deciles) is left out.",
+        'First queryable total per breakdown, used by ilostat_compare_geographies for omitted slice codes. A breakdown without a total, such as deciles, is left out.',
       ),
     unit: z
       .object({
@@ -152,7 +156,7 @@ export const describeIndicatorTool = tool('ilostat_describe_indicator', {
         type_label: z
           .string()
           .optional()
-          .describe('Unit type label; absent when structure_status is unavailable.'),
+          .describe('Unit type label, Rate for RT or Number for NB.'),
         multiplier: z
           .number()
           .describe('Power of ten values are expressed in: 0 units, 3 thousands, 6 millions.'),
@@ -176,7 +180,7 @@ export const describeIndicatorTool = tool('ilostat_describe_indicator', {
       })
       .optional()
       .describe(
-        "Reference areas the indicator covers across its frequencies, from ILOSTAT's structure service; absent when structure_status is unavailable.",
+        'Reference areas the selected dataset covers, absent when its area list is unavailable.',
       ),
     basis_rule: z
       .object({
@@ -225,7 +229,7 @@ export const describeIndicatorTool = tool('ilostat_describe_indicator', {
       .enum(['complete', 'unavailable'])
       .optional()
       .describe(
-        "unavailable when ILOSTAT's structure service has no entry for the indicator or cannot be reached; breakdowns, default_slice, and ref_areas are then absent, and unit carries the catalog's labels without type_label.",
+        'unavailable when a required dataset dictionary is missing or unreadable. Coverage and breakdowns are loaded independently. Units come from the catalog.',
       ),
     catalog_as_of: z.string().describe('ISO timestamp the catalog was last confirmed current.'),
     attribution: z.string().optional().describe('Citation to keep with any use of the data.'),
@@ -242,7 +246,7 @@ export const describeIndicatorTool = tool('ilostat_describe_indicator', {
       .string()
       .optional()
       .describe(
-        'Where to find breakdown codes when the structure service did not supply them, and how to list every related indicator when the list is cut — whichever apply, joined.',
+        'Where to find codes when a dataset dictionary is unavailable and how to list every related indicator when the list is cut.',
       ),
   },
 
@@ -278,17 +282,24 @@ export const describeIndicatorTool = tool('ilostat_describe_indicator', {
       );
     }
 
-    const lookup = await structure.lookup(indicator.code, indicator.lastUpdate, ctx);
-    const shape = lookup.structure;
+    const selected = dataset ?? indicator.datasets[0];
+    if (!selected)
+      throw ctx.fail(
+        'catalog_unavailable',
+        'The ILOSTAT catalog lists no frequency for this indicator.',
+      );
+    const has = breakdownsOf(selected.classification);
+    const slots = (['sex', 'classif1', 'classif2'] as const).filter((slot) => has[slot]);
+    const lists = await structure.lookup(selected, ['ref_area', ...slots], ctx);
+    const available = slots.every((slot) => lists[slot]);
+    const status = available && lists.ref_area ? ('complete' as const) : ('unavailable' as const);
     const cutoff = catalog.projectionCutoff(indicator, snapshot);
     const allRelated = (snapshot.indicatorsByMeasure.get(indicator.measure.code) ?? []).filter(
       (other) => other.code !== indicator.code,
     );
     const related = allRelated.slice(0, RELATED_LIMIT);
-    // Units never differ between an indicator's frequencies; a bare code reads its annual dataset's.
-    const catalogUnit = (dataset ?? indicator.datasets[0])?.unit;
-    const unit = catalogUnit && labelUnit(catalogUnit, shape);
-    const structureNotice = lookup.status === 'unavailable' ? STRUCTURE_NOTICE : undefined;
+    const unit = selected.unit;
+    const structureNotice = status === 'unavailable' ? STRUCTURE_NOTICE : undefined;
     ctx.enrich({ truncated: false, shown: related.length, cap: RELATED_LIMIT });
     // The cut guidance replaces the notice slot, so a cut list carries both in it.
     if (allRelated.length > related.length) {
@@ -303,26 +314,33 @@ export const describeIndicatorTool = tool('ilostat_describe_indicator', {
     }
     ctx.log.info('Described ILOSTAT dataset', {
       indicator: indicator.code,
-      structureStatus: lookup.status,
+      structureStatus: status,
       unitResolved: Boolean(unit),
     });
 
-    /** The SDMX codes the query's slot filter accepts; the rest could only be rejected there. */
-    const breakdown = (dimension: BreakdownDimension, slot: 'classif1' | 'classif2') => {
-      const typeLabel = snapshot.classificationTypes.get(dimension.id)?.label;
+    /** The catalog's classification may differ from the codes in use, e.g. QTL uses DCL. */
+    const breakdown = (dimension: ReadonlySet<string>, slot: 'classif1' | 'classif2') => {
+      const first = dimension.values().next().value;
+      if (!first)
+        throw ctx.fail('catalog_unavailable', 'The ILOSTAT classification list is empty.');
+      const type = classificationTypeOf(first);
+      const typeLabel = snapshot.classificationTypes.get(type)?.label;
       return {
-        type: dimension.id,
+        type,
         ...(typeLabel ? { type_label: typeLabel } : {}),
-        codes: dimension.codes.flatMap((code) => {
-          const entry = classificationInSlot(snapshot, code.code, slot);
-          return entry ? [{ code: code.code, label: entry.label, is_total: code.isTotal }] : [];
+        codes: [...dimension].flatMap((code) => {
+          const entry = classificationInSlot(snapshot, code, slot);
+          return entry ? [{ code, label: entry.label, is_total: isTotal(code, dimension) }] : [];
         }),
       };
     };
     const isAggregate = (code: string) =>
       (snapshot.refAreas.get(code)?.kind ?? (code.startsWith('X') ? 'aggregate' : 'country')) ===
       'aggregate';
-    const areas = shape ? [...shape.refAreas].sort() : [];
+    const areas = lists.ref_area && [...lists.ref_area].sort();
+    const sexCodes = lists.sex ? [...lists.sex].filter((code) => snapshot.sexes.has(code)) : [];
+    const classif1 = defaultClassification(snapshot, lists, 'classif1');
+    const classif2 = defaultClassification(snapshot, lists, 'classif2');
 
     return {
       found: true,
@@ -344,15 +362,23 @@ export const describeIndicatorTool = tool('ilostat_describe_indicator', {
         last_update: variant.lastUpdate,
         has_aggregates: variant.hasAggregates,
       })),
-      ...(shape
+      ...(available
         ? {
             breakdowns: {
-              sex: shape.sexCodes !== undefined,
-              sex_codes: shape.sexCodes ?? [],
-              ...(shape.classif1 ? { classif1: breakdown(shape.classif1, 'classif1') } : {}),
-              ...(shape.classif2 ? { classif2: breakdown(shape.classif2, 'classif2') } : {}),
+              sex: has.sex,
+              sex_codes: sexCodes,
+              ...(lists.classif1 ? { classif1: breakdown(lists.classif1, 'classif1') } : {}),
+              ...(lists.classif2 ? { classif2: breakdown(lists.classif2, 'classif2') } : {}),
             },
-            default_slice: { ...shape.defaultSlice },
+            default_slice: {
+              ...(sexCodes.includes('SEX_T') ? { sex: 'SEX_T' } : {}),
+              ...(classif1 ? { classif1 } : {}),
+              ...(classif2 ? { classif2 } : {}),
+            },
+          }
+        : {}),
+      ...(areas
+        ? {
             ref_areas: {
               countries: areas.filter((code) => !isAggregate(code)),
               aggregates: areas.filter(isAggregate),
@@ -375,7 +401,7 @@ export const describeIndicatorTool = tool('ilostat_describe_indicator', {
         ...(other.classification ? { classification: other.classification } : {}),
       })),
       related_total: allRelated.length,
-      structure_status: lookup.status,
+      structure_status: status,
       catalog_as_of: snapshot.asOf,
       attribution: ATTRIBUTION,
     };

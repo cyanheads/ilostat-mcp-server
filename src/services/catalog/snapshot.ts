@@ -22,6 +22,7 @@ import {
   normalizeAreaCode,
   SEX_SEARCH_WORDS,
 } from './codes.js';
+import { buildSearchFallback } from './search-fallback.js';
 import { htmlToText, stemOf, toIsoTimestamp, wordsOf } from './text.js';
 import {
   AREA_GROUP_TYPES,
@@ -76,8 +77,7 @@ const byCodeMap = <T extends { code: string }>(entries: Iterable<T>): Map<string
 
 /**
  * A dataset's unit from its ToC row: the measure and multiplier columns with
- * their labels, and the type from the indicator code's last segment (`NB`, `RT`),
- * the code SDMX's unit-type codelist uses.
+ * their labels, and the type from the indicator code's last segment (`NB`, `RT`).
  */
 function unitOf(row: IndicatorTocRow): UnitInfo | undefined {
   const measure = row.unit_measure;
@@ -85,10 +85,13 @@ function unitOf(row: IndicatorTocRow): UnitInfo | undefined {
   if (!measure || !/^\d+$/.test(multiplier)) return;
   const measureLabel = row['unit_measure.label'];
   const multiplierLabel = row['unit_mult.label'];
+  const type = row.indicator.slice(row.indicator.lastIndexOf('_') + 1);
+  const typeLabel = type === 'RT' ? 'Rate' : type === 'NB' ? 'Number' : undefined;
   return {
     measure,
     ...(measureLabel ? { measureLabel } : {}),
-    type: row.indicator.slice(row.indicator.lastIndexOf('_') + 1),
+    type,
+    ...(typeLabel ? { typeLabel } : {}),
     multiplier: Number(multiplier),
     ...(multiplierLabel ? { multiplierLabel } : {}),
   };
@@ -224,8 +227,10 @@ function buildRefAreas(
 
   for (const row of toc) {
     const code = row.ref_area;
+    const lastUpdate = toIsoTimestamp(row['last.update']);
     const existing = refAreas.get(code);
     if (existing) {
+      if (lastUpdate) existing.lastUpdates.set(row.freq, lastUpdate);
       existing.frequencies.push(row.freq);
       existing.dataStart = Math.min(existing.dataStart ?? row['data.start'], row['data.start']);
       existing.dataEnd = Math.max(existing.dataEnd ?? row['data.end'], row['data.end']);
@@ -242,6 +247,7 @@ function buildRefAreas(
       label: row['ref_area.label'],
       kind,
       frequencies: [row.freq],
+      lastUpdates: new Map(lastUpdate ? [[row.freq, lastUpdate]] : []),
       dataStart: row['data.start'],
       dataEnd: row['data.end'],
       datasetCount: row['n.indicator'],
@@ -283,6 +289,7 @@ function buildRefAreas(
       label: entry.label,
       kind: entry.code.startsWith('X') ? 'aggregate' : 'country',
       frequencies: [],
+      lastUpdates: new Map(),
     });
   }
   for (const area of refAreas.values()) {
@@ -438,6 +445,7 @@ export function buildSnapshot(raw: RawCatalog, asOf: string): CatalogSnapshot {
   }
 
   const { areaGroups, refAreas } = buildRefAreas(raw.refAreaToc, dictionaries.ref_area);
+  const classifications = buildClassifications(dictionaries.classif1, dictionaries.classif2);
   const catalogEdition = latestCatalogEdition(indicators.map((indicator) => indicator.label));
   const searchVocabulary = [
     ...new Set(indicators.flatMap((indicator) => indicator.search.definition)),
@@ -465,7 +473,8 @@ export function buildSnapshot(raw: RawCatalog, asOf: string): CatalogSnapshot {
     sexes: new Map(
       dictionaries.sex.map((entry) => [entry.code, { code: entry.code, label: entry.label }]),
     ),
-    classifications: buildClassifications(dictionaries.classif1, dictionaries.classif2),
+    classifications,
+    searchFallback: buildSearchFallback(refAreas, classifications, indicators),
     classificationTypes: buildClassificationTypes(dictionaries.classif_type, indicators),
     sources: buildSources(dictionaries.source),
     obsStatus: codeLabelMap(dictionaries.obs_status),

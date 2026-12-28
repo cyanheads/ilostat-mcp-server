@@ -16,7 +16,15 @@ import { periodYear, periodYearsBefore } from '@/services/catalog/codes.js';
 import type { RawObservation } from '@/services/rplumber/types.js';
 import { emptyBasisCounts, type ObservationRow } from './observation-rows.js';
 
-export type CompareSort = 'value_desc' | 'value_asc' | 'ref_area';
+/** Presentation order is independent of the value ranking. */
+export const COMPARE_SORTS = [
+  'value_desc',
+  'value_asc',
+  'ref_area',
+  'change_asc',
+  'change_desc',
+] as const;
+export type CompareSort = (typeof COMPARE_SORTS)[number];
 
 export type MissingReason = 'no_value_in_window' | 'no_value_for_period' | 'not_covered';
 
@@ -52,7 +60,8 @@ export interface Change {
 
 export interface ComparisonEntry {
   change?: Change;
-  rank: number;
+  /** Aggregates are unranked when at least one country has a value. */
+  rank: number | null;
   /** The chosen observation, decoded. `value` is always set. */
   row: ObservationRow & { value: number };
 }
@@ -76,8 +85,6 @@ export interface CompareInput {
   /** Rows with a value, per area. */
   candidates: ReadonlyMap<string, readonly Candidate[]>;
   changeYears?: number;
-  /** Areas the dataset covers, when its SDMX structure is known. */
-  coveredAreas?: ReadonlySet<string>;
   decode: (raw: RawObservation) => ObservationRow;
   mode: CompareMode;
   sort: CompareSort;
@@ -133,10 +140,22 @@ function changeOf(
   };
 }
 
+const byArea = (a: ComparisonEntry, b: ComparisonEntry) =>
+  a.row.ref_area.localeCompare(b.row.ref_area);
+
+/** A missing baseline sorts last in either direction. */
+function byChange(a: ComparisonEntry, b: ComparisonEntry, direction: 1 | -1): number {
+  if (!a.change) return b.change ? 1 : byArea(a, b);
+  if (!b.change) return -1;
+  return direction * (a.change.delta - b.change.delta) || byArea(a, b);
+}
+
 const ORDER: Record<CompareSort, (a: ComparisonEntry, b: ComparisonEntry) => number> = {
-  value_desc: (a, b) => b.row.value - a.row.value || a.row.ref_area.localeCompare(b.row.ref_area),
-  value_asc: (a, b) => a.row.value - b.row.value || a.row.ref_area.localeCompare(b.row.ref_area),
-  ref_area: (a, b) => a.row.ref_area.localeCompare(b.row.ref_area),
+  value_desc: (a, b) => b.row.value - a.row.value || byArea(a, b),
+  value_asc: (a, b) => a.row.value - b.row.value || byArea(a, b),
+  ref_area: byArea,
+  change_asc: (a, b) => byChange(a, b, 1),
+  change_desc: (a, b) => byChange(a, b, -1),
 };
 
 /** Chooses a value per area, ranks, and flags what makes the values hard to compare. */
@@ -149,12 +168,7 @@ export function compareAreas(input: CompareInput): Comparison {
     if (!chosen) {
       missing.push({
         refArea: area,
-        reason:
-          input.coveredAreas && !input.coveredAreas.has(area)
-            ? 'not_covered'
-            : input.mode.kind === 'period'
-              ? 'no_value_for_period'
-              : 'no_value_in_window',
+        reason: input.mode.kind === 'period' ? 'no_value_for_period' : 'no_value_in_window',
       });
       continue;
     }
@@ -165,7 +179,7 @@ export function compareAreas(input: CompareInput): Comparison {
     const base = fromPeriod ? candidates.find((c) => c.raw.period === fromPeriod) : undefined;
     const row = { ...input.decode(chosen.raw), value: chosen.raw.value };
     entries.push({
-      rank: 0,
+      rank: null,
       row,
       ...(base
         ? { change: changeOf(chosen, base, candidates, input.decode, input.betweenRead ?? true) }
@@ -173,7 +187,8 @@ export function compareAreas(input: CompareInput): Comparison {
     });
   }
 
-  const byValue = entries.toSorted(ORDER.value_desc);
+  const countries = entries.filter((entry) => entry.row.ref_area_kind === 'country');
+  const byValue = (countries.length ? countries : entries).sort(ORDER.value_desc);
   byValue.forEach((entry, index) => {
     const previous = byValue[index - 1];
     entry.rank = previous && previous.row.value === entry.row.value ? previous.rank : index + 1;
@@ -190,6 +205,13 @@ export function compareAreas(input: CompareInput): Comparison {
     basisCounts,
     distinctSources: new Set(entries.map((entry) => entry.row.source)).size,
   };
+}
+
+/** Refine missing reasons in place only after the dataset's area list has loaded. */
+export function applyCoverage(missing: Comparison['missing'], covered: ReadonlySet<string>): void {
+  for (const area of missing) {
+    if (!covered.has(area.refArea)) area.reason = 'not_covered';
+  }
 }
 
 /** One area of a staged comparison. */
@@ -214,7 +236,7 @@ export interface ComparisonRow extends Record<string, unknown> {
   obs_status: string | null;
   obs_status_label: string | null;
   period: string;
-  rank: number;
+  rank: number | null;
   ref_area: string;
   ref_area_kind: 'country' | 'aggregate';
   ref_area_label: string | null;

@@ -41,7 +41,7 @@ await createApp({
   setup(core) {
     initIlostatServices({ canvas: core.canvas }).catalog.start();
   },
-  // Release the catalog refresh timer, in-flight loads, and both upstream pacers.
+  // Release the catalog refresh timer, in-flight loads and shared upstream pacer.
   teardown() {
     disposeIlostatServices();
   },

@@ -1,6 +1,6 @@
 /**
- * @fileoverview Tests for the paced, retried HTTP layer both upstream clients share,
- * driven through `RplumberClient` and `SdmxClient` over fetch fakes: the throttling
+ * @fileoverview Tests for the paced, retried HTTP layer
+ * driven through `RplumberClient` over fetch fakes: the throttling
  * mapping (HTTP 429, Cloudflare challenge pages, pacer sheds → `upstream_busy`), the
  * cooldown the in-task busy check trips, retry of transient failures only, each
  * request's body cap (`upstream_too_large`, never retried), error bodies cut off
@@ -14,7 +14,6 @@ import { createFetchMock, type FetchMockRoute } from '@cyanheads/mcp-ts-core/tes
 import { requestContextService } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RplumberClient } from '@/services/rplumber/rplumber-client.js';
-import { SdmxClient } from '@/services/sdmx/sdmx-client.js';
 import {
   isUpstreamBusy,
   type PacingOptions,
@@ -31,7 +30,6 @@ import {
   isStructureRequest,
   rplumberBody,
   streamedCsv,
-  structureDocument,
   structureResponse,
   tooManyRequests,
 } from '../../helpers/ilostat-upstream.js';
@@ -56,13 +54,6 @@ function scope(signal?: AbortSignal): UpstreamScope {
 function rplumber(routes: FetchMockRoute[], overrides: Partial<UpstreamClientOptions> = {}) {
   const http = createFetchMock(routes);
   const client = new RplumberClient(clientOptions(http.fetch, overrides));
-  disposables.push(client);
-  return { http, client };
-}
-
-function sdmx(routes: FetchMockRoute[], overrides: Partial<UpstreamClientOptions> = {}) {
-  const http = createFetchMock(routes);
-  const client = new SdmxClient(clientOptions(http.fetch, overrides));
   disposables.push(client);
   return { http, client };
 }
@@ -176,13 +167,32 @@ describe('throttling → upstream_busy', () => {
     );
   });
 
-  it('omits retryAfter when neither upstream nor a cooldown supplies one', async () => {
-    const { client } = rplumber([sexToc(() => tooManyRequests('Wed, 21 Oct 2026 07:28:00 GMT'))]);
+  it.each([
+    ['Wed, 21 Oct 2026 07:28:00 GMT', 120],
+    ['Wednesday, 21-Oct-26 07:28:00 GMT', 120],
+    ['Wed Oct 21 07:28:00 2026', 120],
+    ['Wed, 21 Oct 2026 07:26:00 GMT', 60],
+  ] as const)('honours the HTTP date %s and the cooldown floor', async (header, seconds) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-10-21T07:26:00.500Z'));
+    const { client } = rplumber([sexToc(() => tooManyRequests(header))], {
+      pacing: COOLDOWN_PACING,
+    });
     const error = await rejection(client.getDictionary('sex', scope()));
-    expect(error.data?.reason).toBe('upstream_busy');
-    expect(error.data).not.toHaveProperty('retryAfter');
-    expect(error.message).toBe('ILOSTAT API (rplumber.ilo.org) is throttling this server.');
+    expect(error.data).toMatchObject({ reason: 'upstream_busy', retryAfter: seconds });
+    expect(error.message).toContain(`retry in about ${seconds} s`);
   });
+
+  it.each([undefined, '1.5', '99999999999999999'])(
+    'omits retryAfter for %s without a cooldown',
+    async (header) => {
+      const { client } = rplumber([sexToc(() => tooManyRequests(header))]);
+      const error = await rejection(client.getDictionary('sex', scope()));
+      expect(error.data?.reason).toBe('upstream_busy');
+      expect(error.data).not.toHaveProperty('retryAfter');
+      expect(error.message).toBe('ILOSTAT API (rplumber.ilo.org) is throttling this server.');
+    },
+  );
 
   it('maps a cf-mitigated challenge page to upstream_busy, whatever its status', async () => {
     const { http, client } = rplumber([sexToc(() => challengePage())], { retry: RETRY_TWICE });
@@ -208,8 +218,18 @@ describe('throttling → upstream_busy', () => {
 });
 
 describe('the busy check trips the pacer cooldown', () => {
+  it('reports the first cooldown again after a full idle interval', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const { client } = rplumber([sexToc(() => tooManyRequests())], { pacing: COOLDOWN_PACING });
+    const first = await rejection(client.getDictionary('sex', scope()));
+    expect(first.data?.retryAfter).toBe(60);
+    await vi.advanceTimersByTimeAsync(660_000);
+    const next = await rejection(client.getDictionary('sex', scope()));
+    expect(next.data?.retryAfter).toBe(60);
+  });
+
   it('after a 429, the next bounded call sheds as upstream_busy without reaching upstream', async () => {
-    const { http, client } = sdmx(
+    const { http, client } = rplumber(
       [
         {
           match: (request) => isStructureRequest(request),
@@ -218,15 +238,15 @@ describe('the busy check trips the pacer cooldown', () => {
         },
         {
           match: (request) => isStructureRequest(request),
-          respond: () => structureResponse(structureDocument('SDG_0552_NOC_RT')),
+          respond: () => structureResponse(['USA']),
         },
       ],
       { pacing: COOLDOWN_PACING },
     );
-    const first = await rejection(client.getDataflowStructure('SDG_0552_NOC_RT', scope()));
+    const first = await rejection(client.getDatasetCodes('SDG_0552_NOC_RT_A', 'ref_area', scope()));
     expect(first.data?.reason).toBe('upstream_busy');
 
-    const shed = await rejection(client.getDataflowStructure('SDG_0552_NOC_RT', scope()));
+    const shed = await rejection(client.getDatasetCodes('SDG_0552_NOC_RT_A', 'ref_area', scope()));
     expect(shed.code).toBe(JsonRpcErrorCode.RateLimited);
     expect(shed.data).toMatchObject({ reason: 'upstream_busy', retryable: true });
     expect(shed.data?.retryAfter).toBeGreaterThanOrEqual(59);
@@ -235,7 +255,7 @@ describe('the busy check trips the pacer cooldown', () => {
   });
 
   it('a challenge page closes the gate the same way', async () => {
-    const { http, client } = sdmx(
+    const { http, client } = rplumber(
       [
         {
           match: (request) => isStructureRequest(request),
@@ -244,13 +264,13 @@ describe('the busy check trips the pacer cooldown', () => {
         },
         {
           match: (request) => isStructureRequest(request),
-          respond: () => structureResponse(structureDocument('SDG_0552_NOC_RT')),
+          respond: () => structureResponse(['USA']),
         },
       ],
       { pacing: COOLDOWN_PACING },
     );
-    await rejection(client.getDataflowStructure('SDG_0552_NOC_RT', scope()));
-    const shed = await rejection(client.getDataflowStructure('SDG_0552_NOC_RT', scope()));
+    await rejection(client.getDatasetCodes('SDG_0552_NOC_RT_A', 'ref_area', scope()));
+    const shed = await rejection(client.getDatasetCodes('SDG_0552_NOC_RT_A', 'ref_area', scope()));
     expect(shed.data?.reason).toBe('upstream_busy');
     expect(http.calls).toHaveLength(1);
   });
@@ -294,7 +314,7 @@ describe('the busy check trips the pacer cooldown', () => {
   });
 
   it('any other failure leaves the gate open', async () => {
-    const { http, client } = sdmx(
+    const { http, client } = rplumber(
       [
         {
           match: (request) => isStructureRequest(request),
@@ -303,35 +323,39 @@ describe('the busy check trips the pacer cooldown', () => {
         },
         {
           match: (request) => isStructureRequest(request),
-          respond: () => structureResponse(structureDocument('SDG_0552_NOC_RT')),
+          respond: () => structureResponse(['USA']),
         },
       ],
       { pacing: COOLDOWN_PACING },
     );
-    const failed = await rejection(client.getDataflowStructure('SDG_0552_NOC_RT', scope()));
+    const failed = await rejection(
+      client.getDatasetCodes('SDG_0552_NOC_RT_A', 'ref_area', scope()),
+    );
     expect(failed.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
-    await expect(client.getDataflowStructure('SDG_0552_NOC_RT', scope())).resolves.toBeDefined();
+    await expect(client.getDatasetCodes('SDG_0552_NOC_RT_A', 'ref_area', scope())).resolves.toEqual(
+      ['USA'],
+    );
     expect(http.calls).toHaveLength(2);
   });
 });
 
 describe('pacer shed → upstream_busy', () => {
   it('rewraps a shed from an exhausted window, keeping its retryAfter', async () => {
-    const { http, client } = sdmx(
+    const { http, client } = rplumber(
       [
         {
           match: (request) => isStructureRequest(request),
-          respond: () => structureResponse(structureDocument('SDG_0552_NOC_RT')),
+          respond: () => structureResponse(['USA']),
         },
       ],
       { pacing: { ...FAST_PACING, limits: [{ requests: 1, perMs: 60_000 }], maxWaitMs: 50 } },
     );
-    await client.getDataflowStructure('SDG_0552_NOC_RT', scope());
-    const shed = await rejection(client.getDataflowStructure('SDG_0552_NOC_RT', scope()));
+    await client.getDatasetCodes('SDG_0552_NOC_RT_A', 'ref_area', scope());
+    const shed = await rejection(client.getDatasetCodes('SDG_0552_NOC_RT_A', 'ref_area', scope()));
     expect(shed.code).toBe(JsonRpcErrorCode.RateLimited);
     expect(shed.data).toMatchObject({ reason: 'upstream_busy', retryable: true, retryAfter: 60 });
     expect(shed.message).toBe(
-      'ILOSTAT SDMX API (sdmx.ilo.org) is throttling this server; retry in about 60 s.',
+      'ILOSTAT API (rplumber.ilo.org) is throttling this server; retry in about 60 s.',
     );
     expect(http.calls).toHaveLength(1);
   });
@@ -414,13 +438,13 @@ describe('body caps → upstream_too_large', () => {
     data: { reason: 'upstream_too_large', retryable: false },
   });
 
-  /** Both clients over one fetch fake that answers every request with `respond`. */
+  /** One fetch fake answers every request with `respond`. */
   function clients(respond: FetchMockRoute['respond']) {
     const http = createFetchMock([{ match: () => true, respond }]);
     const options = clientOptions(http.fetch, { retry: RETRY_TWICE });
-    const both = { rplumber: new RplumberClient(options), sdmx: new SdmxClient(options) };
-    disposables.push(both.rplumber, both.sdmx);
-    return { http, ...both };
+    const client = new RplumberClient(options);
+    disposables.push(client);
+    return { http, rplumber: client };
   }
 
   type Clients = ReturnType<typeof clients>;
@@ -445,10 +469,10 @@ describe('body caps → upstream_too_large', () => {
       call: (c: Clients) => c.rplumber.getRefAreaData(REF_AREA_URL, scope()),
     },
     {
-      label: 'a dataflow structure',
-      cap: 16 * MIB,
-      capText: '16 MiB',
-      call: (c: Clients) => c.sdmx.getDataflowStructure('UNE_DEAP_SEX_AGE_RT', scope()),
+      label: 'a dataset dictionary',
+      cap: 32 * MIB,
+      capText: '32 MiB',
+      call: (c: Clients) => c.rplumber.getDatasetCodes('UNE_DEAP_SEX_AGE_RT_A', 'sex', scope()),
     },
   ])(
     'stops reading $label one chunk past its $capText cap, and never retries it',
@@ -646,14 +670,14 @@ describe('cancellation and disposal', () => {
 });
 
 describe('identifying headers', () => {
-  it('sends Accept-Language en and the User-Agent on SDMX requests too', async () => {
-    const { http, client } = sdmx([
+  it('sends Accept-Language en and the User-Agent on dataset requests too', async () => {
+    const { http, client } = rplumber([
       {
         match: (request) => isStructureRequest(request),
-        respond: () => structureResponse(structureDocument('SDG_0552_NOC_RT')),
+        respond: () => structureResponse(['USA']),
       },
     ]);
-    await client.getDataflowStructure('SDG_0552_NOC_RT', scope());
+    await client.getDatasetCodes('SDG_0552_NOC_RT_A', 'ref_area', scope());
     const headers = http.calls[0]?.request.headers;
     expect(headers?.get('accept-language')).toBe('en');
     expect(headers?.get('user-agent')).toMatch(/^ilostat-mcp-server\//);

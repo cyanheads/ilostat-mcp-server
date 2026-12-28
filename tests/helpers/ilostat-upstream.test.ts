@@ -2,7 +2,7 @@
  * @fileoverview Tests for the observation test infrastructure in
  * `ilostat-upstream.ts`: the catalog extras load into a snapshot, the
  * `/data/indicator` emulator filters a recorded CSV by exactly the URL the client
- * builds (a code filter skipping rows without that cell, and `id` split on a
+ * builds (a filter on an absent breakdown fails the request, and `id` splits on a
  * literal `+` only, a `%2B`-joined one answered `400`, as upstream does) and
  * emulates `latestyear`, the `/data/ref_area` emulator reproduces the recorded
  * latest-year and `classif1` captures from the recorded full history and bounds it
@@ -119,11 +119,9 @@ describe('filterIndicatorCsv', () => {
     ]);
   });
 
-  it('leaves a row without the filtered breakdown unfiltered, and selects datasets by id', () => {
-    const union = { datasetIds: ['LAP_2GDP_NOC_RT_A', 'UNE_2EAP_SEX_AGE_RT_A'] };
-    expect(kept(INDICATOR_CSV.multiDatasetUnion, { ...union, sex: ['SEX_M'] })).toEqual([
+  it('selects only the requested dataset from a union', () => {
+    expect(kept(INDICATOR_CSV.multiDatasetUnion, { datasetIds: ['LAP_2GDP_NOC_RT_A'] })).toEqual([
       'KEN|||2020',
-      'KEN|SEX_M|AGE_YTHADULT_YGE15|2020',
     ]);
     expect(
       kept(INDICATOR_CSV.multiDatasetUnion, { datasetIds: ['UNE_2EAP_SEX_AGE_RT_A'] }),
@@ -224,9 +222,9 @@ describe('indicatorDataRoute', () => {
   const ask = (search: string) => fetch(`${RPLUMBER_ORIGIN}/data/indicator${search}`);
 
   it('splits id on a literal + only, answering a %2B-joined id with the invalid-dataset 400, as upstream does', async () => {
-    const both = await ask('?id=LAP_2GDP_NOC_RT_A+UNE_2EAP_SEX_AGE_RT_A&ref_area=KEN&sex=SEX_T');
+    const both = await ask('?id=LAP_2GDP_NOC_RT_A+UNE_2EAP_SEX_AGE_RT_A&ref_area=KEN');
     expect(both.status).toBe(200);
-    expect((await both.text()).trimEnd().split('\n')).toHaveLength(3);
+    expect((await both.text()).trimEnd().split('\n')).toHaveLength(5);
 
     const joined = await ask('?id=LAP_2GDP_NOC_RT_A%2BUNE_2EAP_SEX_AGE_RT_A&ref_area=KEN');
     expect(joined.status).toBe(400);
@@ -234,6 +232,15 @@ describe('indicatorDataRoute', () => {
       error: 'deprecated or invalid dataset id=LAP_2GDP_NOC_RT_A+UNE_2EAP_SEX_AGE_RT_A',
     });
   });
+
+  it.each(['sex=SEX_T', 'classif1=AGE_YTHADULT_YGE15', 'classif2=GEO_COV_NAT'])(
+    'fails the whole request for an absent slot (%s)',
+    async (filter) => {
+      const result = await ask(`?id=UNE_2EAP_SEX_AGE_RT_A+LAP_2GDP_NOC_RT_A&${filter}`);
+      expect(result.status).toBe(500);
+      expect(await result.json()).toEqual({ error: 'Internal processing error' });
+    },
+  );
 
   it('splits every other list on a literal + or a %2B alike', async () => {
     for (const sex of ['SEX_T+SEX_F', 'SEX_T%2BSEX_F']) {

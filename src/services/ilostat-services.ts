@@ -19,7 +19,6 @@ import { ObservationService } from '@/services/observations/observation-service.
 import { ResponseCache } from '@/services/observations/response-cache.js';
 import { ProfileService } from '@/services/profile/profile-service.js';
 import { RplumberClient } from '@/services/rplumber/rplumber-client.js';
-import { SdmxClient } from '@/services/sdmx/sdmx-client.js';
 import { StructureService } from '@/services/structure/structure-service.js';
 
 export interface IlostatServices {
@@ -29,7 +28,6 @@ export interface IlostatServices {
   observations: ObservationService;
   profiles: ProfileService;
   rplumber: RplumberClient;
-  sdmx: SdmxClient;
   structure: StructureService;
 }
 
@@ -41,7 +39,6 @@ export interface InitIlostatServicesOptions {
   /** Defaults to `ILOSTAT_CATALOG_REFRESH_HOURS`. */
   refreshIntervalMs?: number;
   rplumber?: RplumberClient;
-  sdmx?: SdmxClient;
 }
 
 const HOUR_MS = 3_600_000;
@@ -58,7 +55,6 @@ export function initIlostatServices(options: InitIlostatServicesOptions = {}): I
   const serverConfig = getServerConfig();
   const now = options.now ?? (() => new Date());
   const rplumber = options.rplumber ?? new RplumberClient({ userAgent: userAgent() });
-  const sdmx = options.sdmx ?? new SdmxClient({ userAgent: userAgent() });
   const catalog =
     options.catalog ??
     new CatalogService({
@@ -66,7 +62,7 @@ export function initIlostatServices(options: InitIlostatServicesOptions = {}): I
       now,
       refreshIntervalMs: options.refreshIntervalMs ?? serverConfig.catalogRefreshHours * HOUR_MS,
     });
-  const structure = new StructureService({ sdmx, now });
+  const structure = new StructureService({ rplumber, now });
   const cache = new ResponseCache({ ttlMs: serverConfig.cacheTtlSeconds * 1000, now });
   const bridge = initCanvasBridge(options.canvas, {
     tableTtlMs: serverConfig.datasetTtlSeconds * 1000,
@@ -77,7 +73,6 @@ export function initIlostatServices(options: InitIlostatServicesOptions = {}): I
   });
   services = {
     rplumber,
-    sdmx,
     catalog,
     structure,
     ...(bridge ? { bridge } : {}),
@@ -104,12 +99,11 @@ export function getIlostatServices(): IlostatServices {
   return services;
 }
 
-/** Stops the refresh timer, cancels in-flight work, and disposes both pacers. */
+/** Stops the refresh timer, cancels in-flight work, and disposes the shared pacer. */
 export function disposeIlostatServices(): void {
   if (!services) return;
   services.catalog.dispose();
   services.structure.dispose();
   services.rplumber.dispose();
-  services.sdmx.dispose();
   services = undefined;
 }

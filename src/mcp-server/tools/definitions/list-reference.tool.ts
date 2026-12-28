@@ -31,7 +31,7 @@ const EntrySchema = z
     kind: z
       .enum(['country', 'aggregate'])
       .optional()
-      .describe('ref_areas: country, or an X-coded aggregate (World, region, income group).'),
+      .describe('ref_areas: country, or an X-coded aggregate (World, region, income group, bloc).'),
     frequencies: z
       .array(z.string())
       .optional()
@@ -39,6 +39,19 @@ const EntrySchema = z
         'ref_areas: frequencies with data for the area (A annual, Q quarterly, M monthly).',
       ),
     data_start: z.number().optional().describe('ref_areas: first year with data, any frequency.'),
+    updates: z
+      .array(
+        z
+          .object({
+            frequency: z.string().describe('A annual, Q quarterly, M monthly.'),
+            last_update: z.string().describe('Last upstream update, ISO 8601 without zone offset.'),
+          })
+          .describe('One frequency and its update time.'),
+      )
+      .optional()
+      .describe(
+        'ref_areas: latest update across all datasets for this area at each frequency, where available. A change does not identify which series changed.',
+      ),
     data_end: z.number().optional().describe('ref_areas: last year with data, any frequency.'),
     dataset_count: z
       .number()
@@ -73,7 +86,7 @@ const EntrySchema = z
       .array(z.enum(AREA_GROUP_TYPES))
       .optional()
       .describe(
-        'area_groups: which grouping levels use the code (world is X01, every country); one code can serve several.',
+        'area_groups: which grouping levels use the code. World is X01, every country. Blocs use one published member list across all periods.',
       ),
     member_count: z.number().optional().describe('area_groups: member countries.'),
     members: z
@@ -112,7 +125,7 @@ const EntrySchema = z
 export const listReferenceTool = tool('ilostat_list_reference', {
   title: 'List ILOSTAT reference codes',
   description:
-    "Decode ILOSTAT's code vocabulary: reference areas (ISO3 countries and X-coded aggregates, with World Bank income group and ILO region), the groups that area_group accepts (X01 for every country, ILO regions and subregions, World Bank income groups; exact-code lookups list their member countries), databases, subjects, sex codes, breakdown codes for classif1/classif2 with their classification types, per-country data sources, observation status flags, note codes, and frequencies. Filter by text or look up exact codes; long topics page with a cursor. These are ILOSTAT-wide vocabularies; ilostat_describe_indicator lists the sex and breakdown codes one dataset actually uses.",
+    "Decode ILOSTAT's code vocabulary. Reference areas list ISO3 countries and X-coded aggregates with per-frequency update times, World Bank income group and ILO region. Area groups include X01 for every country, ILO regions and subregions, World Bank income groups and blocs such as EU27 and G20. Look up exact group codes for their member countries. Other topics cover databases, subjects, sex codes, breakdown codes for classif1/classif2 with their classification types, per-country data sources, observation status flags, note codes, and frequencies. Filter by text or look up exact codes. Long topics page with a cursor. Use ilostat_describe_indicator for the sex and breakdown codes one dataset actually uses.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   input: z.object({
@@ -124,8 +137,8 @@ export const listReferenceTool = tool('ilostat_list_reference', {
     filter: blankAsUnset(z.string().max(200).optional()).describe(
       'Text filter: every word must match a word or word prefix of the code or label (case, accents, and punctuation ignored; labor matches labour). Omit to list the whole topic.',
     ),
-    codes: blankFreeArray(z.array(z.string().max(64)).max(100).optional()).describe(
-      'Exact codes to look up (up to 100; case-insensitive, and ILO_GEO_ forms accepted for ref_areas and area_groups). Codes the topic lacks are listed in not_found. With topic area_groups, each group found also lists its member countries.',
+    codes: blankFreeArray(z.array(z.string().max(64)).max(1000).optional()).describe(
+      'Up to 1,000 exact codes after blank removal, including repeats. Case-insensitive, with ILO_GEO_ forms accepted for ref_areas and area_groups. Each page lists misses for the entire lookup in not_found. With topic area_groups, each group found also lists its member countries.',
     ),
     ref_area: blankAsUnset(areaCodeInput(REF_AREA_MESSAGE).optional()).describe(
       'Topic sources only: list the sources of this reference area (ISO3 or X code; case-insensitive, ILO_GEO_ forms accepted).',
@@ -168,7 +181,7 @@ export const listReferenceTool = tool('ilostat_list_reference', {
       .string()
       .optional()
       .describe(
-        'That a limit past the page cap was applied as the cap, why a filter with no searchable word was not applied, why nothing matched, that the cursor starts past the last entry, and how to reach the remaining pages — whichever apply, joined.',
+        'Unavailable bloc memberships omitted from area_groups, a limit applied at the cap, a filter with no searchable word, why nothing matched, a cursor past the last entry, and how to reach the remaining pages — whichever apply, joined.',
       ),
   },
 
@@ -340,6 +353,12 @@ function renderEntry(entry: z.infer<typeof EntrySchema>): string {
   if (entry.ref_area) details.push(`area ${inlineText(entry.ref_area)}`);
   if (entry.source_type) details.push(`source type ${inlineText(entry.source_type)}`);
   if (entry.note_type) details.push(entry.note_type);
+  if (entry.updates?.length) {
+    const pairs = entry.updates.map(
+      ({ frequency, last_update }) => `${inlineText(frequency)} ${inlineText(last_update)}`,
+    );
+    details.push(`updated ${pairs.join(' · ')}`);
+  }
   const suffix = details.length > 0 ? ` · ${details.join(' · ')}` : '';
   const line = `- **${inlineText(entry.code)}** — ${inlineText(entry.label)}${suffix}`;
   if (!entry.members) return line;

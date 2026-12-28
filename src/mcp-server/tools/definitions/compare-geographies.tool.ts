@@ -42,7 +42,7 @@ import { dataframeNotice } from '@/services/canvas-bridge/canvas-bridge.js';
 import { inlineText } from '@/services/catalog/text.js';
 import type { CatalogSnapshot } from '@/services/catalog/types.js';
 import { getIlostatServices } from '@/services/ilostat-services.js';
-import type { ComparisonRow } from '@/services/observations/comparison.js';
+import { COMPARE_SORTS, type ComparisonRow } from '@/services/observations/comparison.js';
 import { codeLabels, noteCodesOf, UNLABELLED } from '@/services/observations/observation-rows.js';
 import type {
   CompareAppliedFilters,
@@ -220,7 +220,7 @@ function pageNotice(
   const cause = outcome.kind === 'page' ? outcome.cause : undefined;
   if (offset === 0 && outcome.nextOffset === undefined && !cause) return;
   return [
-    `Showing areas ${offset + 1}–${offset + shown} of ${total}; ranks, missing, and comparability cover every area.`,
+    `Showing areas ${offset + 1}–${offset + shown} of ${total}; ranks, missing, and comparability cover the full comparison.`,
     ...(cause === 'canvas_off'
       ? ['Dataframes are off in this deployment, so the comparison is not staged for SQL.']
       : []),
@@ -236,7 +236,7 @@ function pageNotice(
 export const compareGeographiesTool = tool('ilostat_compare_geographies', {
   title: 'Compare areas on an ILOSTAT dataset',
   description:
-    "Compare reference areas on one ILOSTAT dataset and one slice — a sex code plus breakdown codes, defaulting to the dataset's totals — giving each area's value at a common period or at its latest non-projected period, optional change over N years, and a rank, with each value's period, source, status, and basis (reported, modelled_estimate, or projection). A change carries the earlier value's source, basis, status, and notes, and flags whether the source or basis differs or the series breaks between the two values. Areas without a value are listed separately with the reason, and the response flags mixed periods and mixed bases rather than hiding them. The areas with a value come back limit at a time from offset, in the sort order, and next_offset continues; ranks, missing, and comparability always cover every area. Select areas by code list, by group (X01 for every country, an ILO region or subregion, or a World Bank income group), or both; X-coded aggregates require a dataset with aggregates.",
+    "Compare reference areas on one ILOSTAT dataset and one slice — a sex code plus breakdown codes, defaulting to the dataset's totals — giving each area's value at a common period or at its latest non-projected period, optional change over N years, with each value's period, source, status, and basis (reported, modelled_estimate, or projection). A change carries the earlier value's source, basis, status, and notes, and flags whether the source or basis differs or the series breaks between the two values. Areas without a value are listed separately with the reason, and the response flags mixed periods and mixed bases rather than hiding them. The areas with a value come back limit at a time from offset, in the sort order, and next_offset continues; rank by value, missing areas and comparability cover the full comparison. Rank countries with values, or aggregates if no country has a value. Sort by change with change_years. Select areas by code list, by group (X01 for every country, an ILO region or subregion, a World Bank income group or a published bloc), or both; X-coded aggregates require a dataset with aggregates.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -249,7 +249,7 @@ export const compareGeographiesTool = tool('ilostat_compare_geographies', {
       'Reference areas (up to 300): ISO3 codes (USA) or X-coded aggregates (X01 World); case-insensitive, ILO_GEO_ forms accepted. At least one of ref_areas or area_group is required.',
     ),
     area_group: blankAsUnset(areaCodeInput(AREA_GROUP_MESSAGE).optional()).describe(
-      "X01 for every country, an ILO region or subregion, or a World Bank income group (X06, X56, X02, …); expands to its member countries. The group's own aggregate is compared only when listed in ref_areas. ilostat_list_reference topic area_groups lists the codes.",
+      'X01 for every country, an ILO region or subregion, a World Bank income group, or a bloc (X92 for EU27). Members are unioned with ref_areas. Include the aggregate itself via ref_areas. Blocs use the same published membership for every period. ilostat_list_reference topic area_groups lists the codes.',
     ),
     sex: blankAsUnset(sexCodeInput().optional()).describe(
       'Sex code SEX_T, SEX_M, SEX_F, or SEX_O; T/M/F/O and total/both/male/female/other are accepted. Defaults to SEX_T on a dataset with a sex breakdown; refused on one without.',
@@ -281,10 +281,8 @@ export const compareGeographiesTool = tool('ilostat_compare_geographies', {
       .describe(
         "Latest mode: let projections (ILO modelled values after the cutoff) be an area's latest value.",
       ),
-    sort: blankAsUnset(
-      z.enum(['value_desc', 'value_asc', 'ref_area']).default('value_desc'),
-    ).describe(
-      'Row order: value_desc (default), value_asc, or ref_area. rank is always by value, highest first.',
+    sort: blankAsUnset(z.enum(COMPARE_SORTS).default('value_desc')).describe(
+      'Order by value_desc (default), value_asc, ref_area, change_asc (largest fall first) or change_desc (largest rise first). Change sorts require change_years and put missing changes last. Ties use area code. Ranks stay by value, excluding aggregates when countries have values.',
     ),
     limit: z.number().int().min(1).default(50).describe('Areas per page.'),
     offset: z
@@ -330,7 +328,12 @@ export const compareGeographiesTool = tool('ilostat_compare_geographies', {
       .array(
         z
           .object({
-            rank: z.number().describe('Rank by value, highest first; ties share a rank.'),
+            rank: z
+              .number()
+              .optional()
+              .describe(
+                'Highest value first, with shared ranks for ties. Omitted for aggregates when any country has a value. Otherwise aggregates rank among themselves.',
+              ),
             ref_area: z.string().describe('Reference area code.'),
             label: z.string().optional().describe('Reference area label.'),
             kind: z.enum(['country', 'aggregate']).describe('country or X-coded aggregate.'),
@@ -404,7 +407,7 @@ export const compareGeographiesTool = tool('ilostat_compare_geographies', {
       .string()
       .optional()
       .describe(
-        'Mixed periods, mixed bases, changes that are not like-for-like, missing areas, a unit the catalog does not list or an area list the structure service could not supply, where the full comparison is staged, which areas the page holds and how to reach the next, or why a first page whose comparison passes the staging threshold was not staged.',
+        'Mixed periods, mixed bases, changes that are not like-for-like, missing areas, a unit the catalog does not list or an unavailable area list, where the full comparison is staged, which areas the page holds and how to reach the next, or why a first page whose comparison passes the staging threshold was not staged.',
       ),
     truncated: z
       .boolean()
@@ -438,11 +441,26 @@ export const compareGeographiesTool = tool('ilostat_compare_geographies', {
     {
       reason: 'unknown_area_group',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'area_group is not X01, an ILO region or subregion, or a World Bank income group.',
+      when: 'area_group is not a supported world, region, subregion, income group or bloc code.',
       recovery:
         'Call ilostat_list_reference with topic area_groups to see the group codes area_group accepts.',
       severity: 'notice',
       thrownBy: 'service',
+    },
+    {
+      reason: 'bloc_membership_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'The catalog could not load the requested bloc’s member countries.',
+      recovery: 'Pass the member countries in ref_areas or retry after the next catalog refresh.',
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'change_years_required',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A change sort was requested without change_years.',
+      recovery: 'Add change_years (1 to 30), or sort by value_desc, value_asc or ref_area.',
+      severity: 'notice',
     },
     {
       reason: 'areas_required',
@@ -491,9 +509,9 @@ export const compareGeographiesTool = tool('ilostat_compare_geographies', {
     {
       reason: 'structure_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'classif1 or classif2 was left to its default and the ILOSTAT structure service could not supply the dataset total codes.',
+      when: 'classif1 or classif2 was left to its default and the dataset breakdown list was unavailable.',
       recovery:
-        "ILOSTAT's structure service could not supply the dataset's total codes; pass an explicit classif1 and classif2 code for each breakdown the dataset has — ilostat_list_reference topic classifications lists them.",
+        "The dataset's total codes are unavailable. Pass an explicit classif1 and classif2 code for each breakdown the dataset has — ilostat_list_reference topic classifications lists them.",
       thrownBy: 'service',
     },
     {
@@ -517,6 +535,14 @@ export const compareGeographiesTool = tool('ilostat_compare_geographies', {
   ],
 
   async handler(input, ctx) {
+    if (
+      (input.sort === 'change_asc' || input.sort === 'change_desc') &&
+      input.change_years === undefined
+    ) {
+      throw ctx.fail('change_years_required', `${input.sort} needs a baseline for the change.`, {
+        ...ctx.recoveryFor('change_years_required'),
+      });
+    }
     if (!input.ref_areas?.length && !input.area_group) {
       throw ctx.fail('areas_required', 'Name the areas to compare.', {
         ...ctx.recoveryFor('areas_required'),
@@ -584,7 +610,7 @@ export const compareGeographiesTool = tool('ilostat_compare_geographies', {
       rows: outcome.rows.map((row) => {
         const change = changeOf(row);
         return {
-          rank: row.rank,
+          ...(row.rank === null ? {} : { rank: row.rank }),
           ref_area: row.ref_area,
           ...(row.ref_area_label ? { label: row.ref_area_label } : {}),
           kind: row.ref_area_kind,
@@ -634,7 +660,7 @@ export const compareGeographiesTool = tool('ilostat_compare_geographies', {
       const source = `${row.source}${row.source_label ? ` — ${row.source_label}` : ''}`;
       const change = row.change ? renderChange(row.change) : '';
       lines.push(
-        `| ${row.rank} | ${tableCell(area)} | ${row.value} | ${tableCell(row.period)} | ${row.basis} | ${tableCell(row.obs_status ?? '')} | ${tableCell(source)} | ${tableCell(row.notes.join(', '))} | ${tableCell(change)} |`,
+        `| ${row.rank ?? '—'} | ${tableCell(area)} | ${row.value} | ${tableCell(row.period)} | ${row.basis} | ${tableCell(row.obs_status ?? '')} | ${tableCell(source)} | ${tableCell(row.notes.join(', '))} | ${tableCell(change)} |`,
       );
     }
     for (const [title, map] of [

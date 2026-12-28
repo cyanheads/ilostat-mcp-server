@@ -440,7 +440,6 @@ describe('/data/indicator records', () => {
     const rows = await streamRows(client, {
       datasetIds: ['LAP_2GDP_NOC_RT_A', 'UNE_2EAP_SEX_AGE_RT_A'],
       refAreas: ['KEN'],
-      classif1: ['AGE_YTHADULT_YGE15'],
       time: ['2020'],
     });
     expect(rows).toHaveLength(4);

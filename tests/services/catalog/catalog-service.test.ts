@@ -105,15 +105,16 @@ async function rejection(promise: Promise<unknown>): Promise<McpError> {
 }
 
 describe('CatalogService readiness', () => {
-  it('loads both ToCs and all 13 dictionaries on first use, stamped with the clock', async () => {
+  it('loads both ToCs, 13 dictionaries and the region lists on first use, stamped with the clock', async () => {
     const clock = manualClock();
     const { catalog, http } = setup({ now: clock.now });
     const snapshot = await catalog.ready(contractCtx());
     expect(snapshot.asOf).toBe('2026-09-26T12:00:00.000Z');
     expect(snapshot.indicators.length).toBeGreaterThan(0);
-    expect(http.calls).toHaveLength(15);
+    expect(http.calls).toHaveLength(16);
+    expect(callUrls(http, (req) => isRplumber(req, '/aggregate/region'))).toHaveLength(1);
     await expect(catalog.ready(contractCtx())).resolves.toBe(snapshot);
-    expect(http.calls).toHaveLength(15);
+    expect(http.calls).toHaveLength(16);
   });
 
   it('shares one load between concurrent callers and with start()', async () => {
@@ -126,7 +127,7 @@ describe('CatalogService readiness', () => {
     ]);
     expect(a).toBe(b);
     expect(b).toBe(c);
-    expect(http.calls).toHaveLength(15);
+    expect(http.calls).toHaveLength(16);
   });
 
   it('fails catalog_unavailable past readyTimeoutMs while the load carries on', async () => {
@@ -151,6 +152,8 @@ describe('CatalogService readiness', () => {
       indicators: expect.any(Array),
     });
     expect(inner.calls).toHaveLength(15);
+    // The required load already used the entire readiness budget.
+    expect(callUrls(inner, (req) => isRplumber(req, '/aggregate/region'))).toHaveLength(0);
   });
 
   it('fails catalog_unavailable against an upstream that never answers', async () => {
@@ -160,6 +163,35 @@ describe('CatalogService readiness', () => {
     expect(error.data?.reason).toBe('catalog_unavailable');
     // the pacer holds the rest of the load behind its concurrency cap
     expect(upstream.urls).toHaveLength(FAST_PACING.maxConcurrent);
+  });
+
+  it('cancels a stalled optional load within readiness without swallowing a caller abort', async () => {
+    vi.useFakeTimers();
+    try {
+      const healthy = createFetchMock(catalogRoutes(loadCatalogFixture()));
+      const stalled = hangingFetch();
+      const started = Promise.withResolvers<void>();
+      const fetch: FetchFn = (url, init) => {
+        if (new URL(url).pathname !== '/aggregate/region') return healthy.fetch(url, init);
+        started.resolve();
+        return stalled.fetch(url, init);
+      };
+      const { catalog } = setup({ fetch, readyTimeoutMs: 700 });
+      const caller = new AbortController();
+      const waiting = catalog.ready(contractCtx(caller.signal));
+      const other = catalog.ready(contractCtx());
+      await started.promise;
+      caller.abort(new Error('client left'));
+      await expect(waiting).rejects.toThrow('client left');
+      expect(stalled.signals[0]?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(700);
+      const snapshot = await other;
+      expect(stalled.signals[0]?.aborted).toBe(true);
+      expect(snapshot.areaGroups.has('X83')).toBe(false);
+      expect(snapshot.areaGroups.get('X06')?.members).toEqual(['KEN']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('rejects with the abort reason, not catalog_unavailable, when the caller cancels', async () => {

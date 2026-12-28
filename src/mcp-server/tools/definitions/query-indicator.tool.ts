@@ -72,9 +72,18 @@ const AppliedFiltersSchema = z
       .number()
       .optional()
       .describe('Areas sent upstream: ref_areas plus the area_group members.'),
-    sex: z.array(z.string()).optional().describe('Sex codes sent.'),
-    classif1: z.array(z.string()).optional().describe('classif1 codes sent.'),
-    classif2: z.array(z.string()).optional().describe('classif2 codes sent.'),
+    sex: z
+      .array(z.string())
+      .optional()
+      .describe('Sex codes sent to datasets with a sex breakdown.'),
+    classif1: z
+      .array(z.string())
+      .optional()
+      .describe('Codes sent to datasets with a first classification.'),
+    classif2: z
+      .array(z.string())
+      .optional()
+      .describe('Codes sent to datasets with a second classification.'),
     sources: z.array(z.string()).optional().describe('Source codes sent.'),
     time: z.string().optional().describe('Exact period sent.'),
     time_from: z.string().optional().describe('First year sent.'),
@@ -172,7 +181,7 @@ function pageNotice(
 export const queryIndicatorTool = tool('ilostat_query_indicator', {
   title: 'Query ILOSTAT observations',
   description:
-    "Fetch observations for up to 3 ILOSTAT datasets per call, filtered by reference area or area group, sex, breakdown codes (classif1, classif2), source, and period; datasets past the first 3 come back as remaining_dataset_ids for another call. Rows keep their source, observation status, decoded notes, and a basis — reported, modelled_estimate, or projection — and the response echoes every filter applied, including the best-source default. Codes are checked against ILOSTAT's dictionaries before the request is sent: ilostat_list_reference lists valid codes and ilostat_describe_indicator lists the codes a dataset actually uses. Rows come back limit at a time from offset, with next_offset while rows remain. Follow the notice near the row ceiling. On the first page, a result past the staging threshold is also staged in full as a df_<id> dataframe for SQL through ilostat_dataframe_describe and ilostat_dataframe_query when this deployment enables dataframes. A request with no filters at all is refused when the dataset exceeds the row ceiling; a filtered result past the ceiling is paged but not staged, and a page reaching past the ceiling is refused with guidance to narrow the request.",
+    "Fetch observations for up to 3 ILOSTAT datasets per call, filtered by reference area or area group, sex, breakdown codes (classif1, classif2), source, and period; datasets past the first 3 come back as remaining_dataset_ids for another call. Each dataset receives only the breakdown filters it supports. The notice names omitted filters. Rows keep their source, observation status, decoded notes, and a basis — reported, modelled_estimate, or projection — and the response echoes every filter applied, including the best-source default. Codes are checked against ILOSTAT's dictionaries before the request is sent: ilostat_list_reference lists valid codes and ilostat_describe_indicator lists the codes a dataset actually uses. Rows come back limit at a time from offset, with next_offset while rows remain. Follow the notice near the row ceiling. On the first page, a result past the staging threshold is also staged in full as a df_<id> dataframe for SQL through ilostat_dataframe_describe and ilostat_dataframe_query when this deployment enables dataframes. A request is refused when the datasets left unfiltered exceed the row ceiling; a filtered result past the ceiling is paged but not staged, and a page reaching past the ceiling is refused with guidance to narrow the request.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -192,7 +201,7 @@ export const queryIndicatorTool = tool('ilostat_query_indicator', {
       'Reference areas (up to 300): ISO3 country codes (USA) or X-coded aggregates (X01 World); case-insensitive, ILO_GEO_ forms accepted. Aggregates need a dataset with has_aggregates true. Omit for every area.',
     ),
     area_group: blankAsUnset(areaCodeInput(AREA_GROUP_MESSAGE).optional()).describe(
-      'X01 for every country, an ILO region or subregion, or a World Bank income group (X06, X56, X02, …); expands to its member countries, unioned with ref_areas. ilostat_list_reference topic area_groups lists the codes.',
+      'X01 for every country, an ILO region or subregion, a World Bank income group, or a bloc (X92 for EU27). Members are unioned with ref_areas. Include the aggregate itself via ref_areas. Blocs use the same published membership for every period. ilostat_list_reference topic area_groups lists the codes.',
     ),
     sex: blankFreeArray(z.array(sexCodeInput()).max(4).optional()).describe(
       'Sex codes SEX_T, SEX_M, SEX_F, SEX_O; T/M/F/O and total/both/male/female/other are accepted.',
@@ -327,7 +336,7 @@ export const queryIndicatorTool = tool('ilostat_query_indicator', {
                 reason: z
                   .enum(AREA_WITHOUT_ROWS_REASONS)
                   .describe(
-                    "not_covered: absent from the dataset's area list in its SDMX structure. no_rows: listed there, but no rows for these filters and period; every entry is no_rows when that list is unavailable, which notice says.",
+                    "not_covered: absent from the dataset's area list. no_rows: listed there, but no rows for these filters and period. Every entry is no_rows when that list is unavailable, which notice says.",
                   ),
               })
               .describe('One requested area with no rows from one queried dataset.'),
@@ -378,10 +387,18 @@ export const queryIndicatorTool = tool('ilostat_query_indicator', {
     {
       reason: 'unknown_area_group',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'area_group is not X01, an ILO region or subregion, or a World Bank income group.',
+      when: 'area_group is not a supported world, region, subregion, income group or bloc code.',
       recovery:
         'Call ilostat_list_reference with topic area_groups to see the group codes area_group accepts.',
       severity: 'notice',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'bloc_membership_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'The catalog could not load the requested bloc’s member countries.',
+      recovery: 'Pass the member countries in ref_areas or retry after the next catalog refresh.',
+      retryable: true,
       thrownBy: 'service',
     },
     {
@@ -405,7 +422,7 @@ export const queryIndicatorTool = tool('ilostat_query_indicator', {
     {
       reason: 'request_too_broad',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'No filters at all and the unfiltered size exceeds the row ceiling.',
+      when: 'The datasets left unfiltered exceed the row ceiling, including those without the requested breakdowns.',
       recovery:
         'Add ref_areas or area_group, a time_from/time_to window, latest_only, or sex/classif1 filters; ilostat_describe_indicator lists the codes this dataset uses.',
       severity: 'notice',

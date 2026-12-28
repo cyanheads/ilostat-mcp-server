@@ -1,6 +1,6 @@
 /**
  * @fileoverview Tests for `ilostat_describe_indicator` against the recorded catalog
- * (rplumber fetch seam) and the recorded SDMX structures (SDMX fetch seam):
+ * and dataset dictionaries at the rplumber fetch seam:
  * dataset-ID and bare-indicator hits, ID normalization, the three
  * basis-rule cutoffs, breakdown codes with totals and group headers, the default
  * slice, units, areas, degradation to `structure_status: 'unavailable'`, the miss
@@ -32,9 +32,6 @@ import {
   isStructureRequest,
   loadCatalogFixture,
   observationCatalogFixture,
-  SDMX_ORIGIN,
-  sdmxText,
-  structureDocument,
   structureResponse,
   structureRoute,
   tocRow,
@@ -52,22 +49,14 @@ afterEach(() => {
 type Output = Awaited<ReturnType<typeof describeIndicatorTool.handler>>;
 
 const STRUCTURE_NOTICE =
-  'Breakdown codes are unavailable from the ILOSTAT structure service; ilostat_list_reference topic classifications lists every breakdown code.';
+  'Dataset breakdowns or coverage are unavailable. Use ilostat_list_reference topic classifications for the global list of breakdown codes.';
 
-/** UNE_DEAP_SEX_AGE_RT's unit labelled from its SDMX structure. */
+/** UNE_DEAP_SEX_AGE_RT's catalog unit. */
 const PERCENT_UNIT = {
-  measure: 'PT',
-  measure_label: 'Percentage',
-  type: 'RT',
-  type_label: 'Rate',
-  multiplier: 0,
-  multiplier_label: 'Units',
-};
-/** The same unit as the catalog's ToC row labels it, when the structure is unavailable: no type label. */
-const PERCENT_UNIT_FROM_TOC = {
   measure: 'PT',
   measure_label: '%',
   type: 'RT',
+  type_label: 'Rate',
   multiplier: 0,
   multiplier_label: 'units',
 };
@@ -108,10 +97,10 @@ function contentText(result: Awaited<ReturnType<typeof runToolContract>>): strin
   return result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n');
 }
 
-/** Every SDMX request a call sent, as paths: structure requests only, never `/rest/data/`. */
-const sdmxCalls = (wired: ReturnType<typeof wireServices>) =>
-  callUrls(wired.http, (request) => new URL(request.url).origin === SDMX_ORIGIN).map(
-    (url) => url.pathname,
+const UNE = 'UNE_DEAP_SEX_AGE_RT_A';
+const metadataCalls = (wired: ReturnType<typeof wireServices>) =>
+  callUrls(wired.http, (request) => isStructureRequest(request)).map((url) =>
+    url.searchParams.get('var'),
   );
 
 /** The recorded catalog plus `extra` more indicators sharing UNE_DEAP_SEX_AGE_RT's measure, which already has one other. */
@@ -138,10 +127,10 @@ function catalogWithoutIloEdition(): CatalogFixture {
 }
 
 describe('hits', () => {
-  it('describes a dataset from the catalog and one SDMX structure request, the unit labelled from it', async () => {
+  it('describes a dataset using only the applicable lists and the catalog unit', async () => {
     const wired = wireServices();
     const { result, enrichment } = await describeId('UNE_DEAP_SEX_AGE_RT_A');
-    expect(sdmxCalls(wired)).toEqual(['/rest/dataflow/ILO/DF_UNE_DEAP_SEX_AGE_RT/latest']);
+    expect(metadataCalls(wired)).toEqual(['ref_area', 'sex', 'classif1']);
     expect(result).toEqual({
       found: true,
       dataset_id: 'UNE_DEAP_SEX_AGE_RT_A',
@@ -186,8 +175,7 @@ describe('hits', () => {
               label: 'Age (Aggregate bands): 15-24',
               is_total: false,
             },
-            // AGE_AGGREGATE_Y25-54 is in the SDMX constraint but not the classif1
-            // dictionary, so ilostat_query_indicator would reject it: left out
+            // AGE_AGGREGATE_Y25-54 is absent from the global classif1 dictionary.
           ],
         },
       },
@@ -297,17 +285,17 @@ describe('hits', () => {
     });
     expect(result.unit).toEqual({
       measure: 'PS',
-      measure_label: 'Persons',
+      measure_label: 'persons',
       type: 'NB',
       type_label: 'Number',
       multiplier: 3,
-      multiplier_label: 'Thousands',
+      multiplier_label: 'thousands',
     });
   });
 
   it('lists a breakdown code only when the dictionary accepts it in that slot', async () => {
     const fixture = loadCatalogFixture();
-    // DSB_STATUS_X is left a classif1 code only; SDMX still lists it under the second breakdown
+    // DSB_STATUS_X remains listed in the dataset's second slot but only the global first slot.
     fixture.dictionaries.classif2 = (fixture.dictionaries.classif2 ?? []).filter(
       (row) => row.classif2 !== 'DSB_STATUS_X',
     );
@@ -406,7 +394,7 @@ describe('hits', () => {
   it('composes the cut notice after the structure-unavailable notice', async () => {
     wireServices({
       fixture: catalogWithRelated(25),
-      routes: [structureRoute('UNE_DEAP_SEX_AGE_RT', () => tooManyRequests('60'))],
+      routes: [structureRoute(UNE, () => tooManyRequests('60'))],
     });
     const result = await runToolContract(describeIndicatorTool, {
       dataset_id: 'UNE_DEAP_SEX_AGE_RT_A',
@@ -421,16 +409,36 @@ describe('hits', () => {
     expect(contentText(result)).toContain(`> ${STRUCTURE_NOTICE} ${RELATED_CUT_NOTICE}`);
   });
 
-  it('serves a repeat describe of the indicator, any frequency, from the structure cache', async () => {
+  it('isolates frequencies and uses the annual lists for a bare indicator', async () => {
     const wired = wireServices();
-    await describeId('UNE_DEAP_SEX_AGE_RT_A');
-    const first = sdmxCalls(wired).length;
-    await describeId('UNE_DEAP_SEX_AGE_RT_M');
-    await describeId('une_deap_sex_age_rt');
-    expect(sdmxCalls(wired)).toHaveLength(first);
+    const annual = await describeId(UNE);
+    const monthly = await runToolContract(describeIndicatorTool, {
+      dataset_id: 'UNE_DEAP_SEX_AGE_RT_M',
+    });
+    expect(monthly.structuredContent).toMatchObject({
+      ref_areas: { countries: ['USA'], aggregates: [], count: 1 },
+      breakdowns: { classif1: { codes: [{ code: 'AGE_YTHADULT_YGE15', is_total: true }] } },
+    });
+    expect(contentText(monthly)).toContain('1 area: 1 country, 0 aggregates');
+    expect(contentText(monthly)).not.toContain('AGE_AGGREGATE_YGE15');
+    expect((await describeId('une_deap_sex_age_rt')).result.breakdowns).toEqual(
+      annual.result.breakdowns,
+    );
+    expect(metadataCalls(wired)).toHaveLength(6);
   });
 
-  it('sends Accept-Language en on every catalog and SDMX request', async () => {
+  it('selects the quarterly dataset when no annual dataset exists', async () => {
+    const fixture = loadCatalogFixture();
+    fixture.indicatorToc = fixture.indicatorToc.filter((row) => row.id !== UNE);
+    const wired = wireServices({ fixture });
+    const { result } = await describeId('df_une_deap_sex_age_rt');
+    expect(result.ref_areas?.countries).toEqual(['KEN', 'USA']);
+    expect(
+      callUrls(wired.http, (request) => isStructureRequest(request, 'UNE_DEAP_SEX_AGE_RT_Q')),
+    ).toHaveLength(3);
+  });
+
+  it('sends Accept-Language en on every catalog and dataset request', async () => {
     const wired = wireServices();
     await describeId('UNE_DEAP_SEX_AGE_RT_A');
     expect(wired.http.calls.length).toBeGreaterThan(15);
@@ -499,7 +507,7 @@ describe('basis rule', () => {
 });
 
 describe('misses', () => {
-  it('returns found: false with guidance and nothing else for an unknown code, without SDMX', async () => {
+  it('returns found: false with guidance and nothing else for an unknown code, without metadata', async () => {
     const wired = wireServices();
     const { result, enrichment } = await describeId('NOPE_NOT_REAL_A');
     expect(result).toEqual({
@@ -509,7 +517,7 @@ describe('misses', () => {
       catalog_as_of: '2026-09-26T12:00:00.000Z',
     });
     expect(enrichment).toEqual({});
-    expect(sdmxCalls(wired)).toHaveLength(0);
+    expect(metadataCalls(wired)).toHaveLength(0);
   });
 
   it.each([
@@ -525,7 +533,7 @@ describe('misses', () => {
       guidance: `${joined} names several codes; describe one dataset per call, for example UNE_DEAP_SEX_AGE_RT_A, and call again for each of the others.`,
       catalog_as_of: '2026-09-26T12:00:00.000Z',
     });
-    expect(sdmxCalls(wired)).toHaveLength(0);
+    expect(metadataCalls(wired)).toHaveLength(0);
   });
 
   it('answers a comma-space joined value with the one-per-call guidance on both surfaces', async () => {
@@ -540,7 +548,7 @@ describe('misses', () => {
     const text = contentText(result);
     expect(text).toContain('**No match.**');
     expect(text).toContain(guidance);
-    expect(sdmxCalls(wired)).toHaveLength(0);
+    expect(metadataCalls(wired)).toHaveLength(0);
   });
 
   it.each([
@@ -578,13 +586,70 @@ describe('misses', () => {
 });
 
 describe('degraded structure', () => {
+  it.each(['ref_area', 'classif1'] as const)(
+    'keeps independent information on malformed %s',
+    async (slot) => {
+      wireServices({
+        routes: [structureRoute(UNE, () => Response.json([{ code: 'USA' }, {}]), slot)],
+      });
+      const result = await runToolContract(describeIndicatorTool, { dataset_id: UNE });
+      expect(result.structuredContent).toMatchObject({
+        structure_status: 'unavailable',
+        unit: PERCENT_UNIT,
+        notice: STRUCTURE_NOTICE,
+      });
+      expect(contentText(result)).toContain(STRUCTURE_NOTICE);
+      if (slot === 'ref_area') {
+        expect(result.structuredContent).not.toHaveProperty('ref_areas');
+        expect(contentText(result)).not.toContain('### Reference areas');
+        expect(result.structuredContent).toHaveProperty(
+          'default_slice.classif1',
+          'AGE_YTHADULT_YGE15',
+        );
+        expect(contentText(result)).toContain('classif1 AGE_YTHADULT_YGE15');
+      } else {
+        expect(result.structuredContent).not.toHaveProperty('breakdowns');
+        expect(result.structuredContent).not.toHaveProperty('default_slice');
+        expect(contentText(result)).not.toContain('### Breakdowns');
+        expect(result.structuredContent).toHaveProperty('ref_areas.count', 5);
+        expect(contentText(result)).toContain('Countries: ABW, KEN, USA');
+      }
+    },
+  );
+
+  it('selects the first queryable total while preserving the order and other totals', async () => {
+    wireServices({
+      routes: [
+        structureRoute(
+          UNE,
+          () =>
+            structureResponse([
+              'AGE_5YRBANDS_YGE15',
+              'AGE_YTHADULT_Y15-24',
+              'AGE_AGGREGATE_YGE15',
+              'AGE_YTHADULT_YGE15',
+            ]),
+          'classif1',
+        ),
+      ],
+    });
+    const result = await runToolContract(describeIndicatorTool, { dataset_id: UNE });
+    expect(result.structuredContent).toHaveProperty(
+      'default_slice.classif1',
+      'AGE_AGGREGATE_YGE15',
+    );
+    expect(contentText(result)).toContain(
+      'Default slice: sex SEX_T · classif1 AGE_AGGREGATE_YGE15',
+    );
+    expect(contentText(result)).not.toContain('AGE_5YRBANDS_YGE15');
+  });
   const catalogFields = {
     found: true,
     indicator: 'POP_2POP_SEX_NB',
     structure_status: 'unavailable',
   };
 
-  it('SDMX has no dataflow: structure_status unavailable, catalog fields and unit kept, notice on breakdowns', async () => {
+  it('missing dictionaries: structure_status unavailable, catalog fields and unit kept, notice on breakdowns', async () => {
     wireServices();
     const { result, enrichment } = await describeId('POP_2POP_SEX_NB_A');
     expect(result).toMatchObject(catalogFields);
@@ -595,16 +660,19 @@ describe('degraded structure', () => {
       measure: 'PS',
       measure_label: 'persons',
       type: 'NB',
+      type_label: 'Number',
       multiplier: 3,
       multiplier_label: 'thousands',
     });
     expect(result.datasets).toHaveLength(1);
     expect(result.basis_rule?.projection_after_year).toBe(2023);
     expect(enrichment).toEqual({ truncated: false, shown: 0, cap: 20, notice: STRUCTURE_NOTICE });
-    expect(render(result)).toContain('Unit: persons (PS) · type NB · multiplier 3 (thousands)');
+    expect(render(result)).toContain(
+      'Unit: persons (PS) · type Number (NB) · multiplier 3 (thousands)',
+    );
   });
 
-  it("SDMX unreachable: the unit keeps the catalog's labels, the next minute degrades without asking, and SDMX is asked again after it", async () => {
+  it('remembers a failure for one minute, retaining the catalog unit through recovery', async () => {
     let down = true;
     let current = FIXED_NOW.getTime();
     const unreachable: FetchMockRoute = {
@@ -615,38 +683,38 @@ describe('degraded structure', () => {
     const structureCalls = () => callUrls(wired.http, (request) => isStructureRequest(request));
     const degraded = await describeId('UNE_DEAP_SEX_AGE_RT_A');
     expect(degraded.result.structure_status).toBe('unavailable');
-    expect(degraded.result.unit).toEqual(PERCENT_UNIT_FROM_TOC);
+    expect(degraded.result.unit).toEqual(PERCENT_UNIT);
     expect(degraded.enrichment.notice).toBe(STRUCTURE_NOTICE);
 
     down = false;
     const remembered = await describeId('UNE_DEAP_SEX_AGE_RT_A');
     expect(remembered.result.structure_status).toBe('unavailable');
-    expect(structureCalls()).toHaveLength(1);
+    expect(structureCalls()).toHaveLength(3);
 
     current += 60_000;
     const recovered = await describeId('UNE_DEAP_SEX_AGE_RT_A');
     expect(recovered.result.structure_status).toBe('complete');
     expect(recovered.result.unit).toEqual(PERCENT_UNIT);
     expect(recovered.enrichment).toEqual({ truncated: false, shown: 1, cap: 20 });
-    expect(structureCalls()).toHaveLength(2);
+    expect(structureCalls()).toHaveLength(6);
   });
 
-  it('SDMX throttling (429) degrades rather than failing the describe', async () => {
+  it('metadata throttling (429) degrades rather than failing the describe', async () => {
     wireServices({
-      routes: [structureRoute('UNE_DEAP_SEX_AGE_RT', () => tooManyRequests('60'))],
+      routes: [structureRoute(UNE, () => tooManyRequests('60'))],
     });
     const { result, enrichment } = await describeId('UNE_DEAP_SEX_AGE_RT_A');
     expect(result.structure_status).toBe('unavailable');
-    expect(result.unit).toEqual(PERCENT_UNIT_FROM_TOC);
+    expect(result.unit).toEqual(PERCENT_UNIT);
     expect(enrichment.notice).toBe(STRUCTURE_NOTICE);
   });
 
-  it('SDMX refusing every data request (403) leaves describe whole: it sends none', async () => {
+  it('refusing every data request (403) leaves describe whole: it sends none', async () => {
     const wired = wireServices({
       routes: [
         {
-          match: (request) => new URL(request.url).pathname.startsWith('/rest/data/'),
-          respond: () => sdmxText('403 - Forbidden: Access is denied.', 403),
+          match: (request) => new URL(request.url).pathname.startsWith('/data/'),
+          respond: () => new Response('Forbidden', { status: 403 }),
         },
       ],
     });
@@ -654,14 +722,15 @@ describe('degraded structure', () => {
     expect(result.structure_status).toBe('complete');
     expect(result.unit).toEqual({
       measure: 'PS',
-      measure_label: 'Persons',
+      measure_label: 'persons',
       type: 'NB',
       type_label: 'Number',
       multiplier: 3,
-      multiplier_label: 'Thousands',
+      multiplier_label: 'thousands',
     });
     expect(enrichment).toEqual({ truncated: false, shown: 1, cap: 20 });
-    expect(sdmxCalls(wired)).toEqual(['/rest/dataflow/ILO/DF_EMP_TEMP_SEX_INS_DSB_NB/latest']);
+    expect(metadataCalls(wired)).toEqual(['ref_area', 'sex', 'classif1', 'classif2']);
+    expect(callUrls(wired.http).filter((url) => url.pathname.startsWith('/data/'))).toEqual([]);
   });
 
   it('a ToC row without unit fields: unit absent, with no notice while the structure is complete', async () => {
@@ -708,7 +777,7 @@ describe('errors', () => {
       retryable: true,
       recovery: { hint: CATALOG_UNAVAILABLE_RECOVERY },
     });
-    expect(sdmxCalls(wired)).toHaveLength(0);
+    expect(metadataCalls(wired)).toHaveLength(0);
   });
 });
 
@@ -722,7 +791,7 @@ describe('format()', () => {
       'Database: Labour Force Statistics (LFS)',
       'Subject: Unemployment and labour underutilization (LUU)',
       'Measure: Unemployment rate (previous ILO definition - ICLS13) (UNE_DEAP_RT)',
-      'Unit: Percentage (PT) · type Rate (RT) · multiplier 0 (Units)',
+      'Unit: % (PT) · type Rate (RT) · multiplier 0 (units)',
       'Has aggregates: true',
       'Basis rule: rows sourced "ILO - Modelled Estimates" are modelled estimates through 2024 and projections after it (rule catalog_edition, edition Nov. 2025); every other source is reported · database is modelled: false',
       'Structure: complete',
@@ -748,7 +817,7 @@ describe('format()', () => {
     ]) {
       expect(text.split('\n')).toContain(line);
     }
-    // in the SDMX constraint, not the classif1 dictionary
+    // In the dataset's list but absent from the global classif1 dictionary.
     expect(text).not.toContain('AGE_AGGREGATE_Y25-54');
   });
 
@@ -780,7 +849,7 @@ describe('format()', () => {
     expect(emp).toContain(
       'Default slice: sex SEX_T · classif1 INS_SECTOR_TOTAL · classif2 DSB_STATUS_TOTAL',
     );
-    expect(emp).toContain('Unit: Persons (PS) · type Number (NB) · multiplier 3 (Thousands)');
+    expect(emp).toContain('Unit: persons (PS) · type Number (NB) · multiplier 3 (thousands)');
     const decile = render((await describeId('LAP_2LID_QTL_RT_A')).result);
     expect(decile).toContain('Sex breakdown: false');
     expect(decile).toContain('Default slice: no total codes');
@@ -797,18 +866,11 @@ describe('format()', () => {
   });
 
   it('wraps long area lists at 20 codes a line, classifying uncatalogued codes by their X prefix', async () => {
-    const document = structureDocument('UNE_DEAP_SEX_AGE_RT') as {
-      data: {
-        contentConstraints: { cubeRegions: { keyValues: { id: string; values: string[] }[] }[] }[];
-      };
-    };
     const countries = Array.from({ length: 44 }, (_, i) => `C${String(i).padStart(2, '0')}`);
-    const areaKey = document.data.contentConstraints[0]?.cubeRegions[0]?.keyValues.find(
-      (entry) => entry.id === 'REF_AREA',
-    );
-    if (areaKey) areaKey.values = ['C00', ...countries.slice(1), 'X06', 'X99'];
     wireServices({
-      routes: [structureRoute('UNE_DEAP_SEX_AGE_RT', () => structureResponse(document))],
+      routes: [
+        structureRoute(UNE, () => structureResponse([...countries, 'X06', 'X99']), 'ref_area'),
+      ],
     });
     const { result } = await describeId('UNE_DEAP_SEX_AGE_RT_A');
     expect(result.ref_areas).toEqual({
@@ -873,7 +935,7 @@ describe('format()', () => {
     });
     const lines = render(result).split(/\r\n|[\r\n]/);
     expect(lines).toContain(
-      'Unit: persons ## injected unit (PS) · type NB · multiplier 3 (thousands ## injected multiplier)',
+      'Unit: persons ## injected unit (PS) · type Number (NB) · multiplier 3 (thousands ## injected multiplier)',
     );
     expect(lines.some((line) => line.startsWith('## injected'))).toBe(false);
   });
@@ -891,17 +953,11 @@ describe('format()', () => {
     const related = tocRow(fixture, 'UNE_DEAP_SEX_EDU_RT_A');
     related.indicator = 'UNE_DEAP_SEX_EDU_RT\r\n## injected related';
     related.classification = 'SEX_EDU\n## injected classification';
-    const document = structureDocument('UNE_DEAP_SEX_AGE_RT') as {
-      data: {
-        contentConstraints: { cubeRegions: { keyValues: { id: string; values: string[] }[] }[] }[];
-      };
-    };
-    document.data.contentConstraints[0]?.cubeRegions[0]?.keyValues
-      .find((entry) => entry.id === 'SEX')
-      ?.values.push('SEX_X\u2028## injected sex');
+    const injected = 'SEX_X\u2028## injected sex';
+    fixture.dictionaries.sex?.push({ sex: injected, 'sex.label': 'Injected' });
     wireServices({
       fixture,
-      routes: [structureRoute('UNE_DEAP_SEX_AGE_RT', () => structureResponse(document))],
+      routes: [structureRoute(UNE, () => structureResponse(['SEX_T', injected]), 'sex')],
     });
     const result = await runToolContract(describeIndicatorTool, {
       dataset_id: 'UNE_DEAP_SEX_AGE_RT_A',
@@ -934,17 +990,8 @@ describe('format()', () => {
     [['ABW'], '1 area: 1 country, 0 aggregates'],
     [['ABW', 'X01'], '2 areas: 1 country, 1 aggregate'],
   ])('counts the areas %j in the singular where one, on both surfaces', async (areas, line) => {
-    const document = structureDocument('UNE_DEAP_SEX_AGE_RT') as {
-      data: {
-        contentConstraints: { cubeRegions: { keyValues: { id: string; values: string[] }[] }[] }[];
-      };
-    };
-    const areaKey = document.data.contentConstraints[0]?.cubeRegions[0]?.keyValues.find(
-      (entry) => entry.id === 'REF_AREA',
-    );
-    if (areaKey) areaKey.values = areas;
     wireServices({
-      routes: [structureRoute('UNE_DEAP_SEX_AGE_RT', () => structureResponse(document))],
+      routes: [structureRoute(UNE, () => structureResponse(areas), 'ref_area')],
     });
     const result = await runToolContract(describeIndicatorTool, {
       dataset_id: 'UNE_DEAP_SEX_AGE_RT_A',

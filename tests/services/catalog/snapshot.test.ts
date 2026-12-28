@@ -90,6 +90,7 @@ describe('catalog snapshot', () => {
       measure: 'PT',
       measureLabel: '%',
       type: 'RT',
+      typeLabel: 'Rate',
       multiplier: 0,
       multiplierLabel: 'units',
     });
@@ -97,6 +98,7 @@ describe('catalog snapshot', () => {
       measure: 'PS',
       measureLabel: 'persons',
       type: 'NB',
+      typeLabel: 'Number',
       multiplier: 3,
       multiplierLabel: 'thousands',
     });
@@ -117,6 +119,7 @@ describe('catalog snapshot', () => {
     expect(snapshot.datasets.get('POP_2POP_SEX_NB_A')?.unit).toEqual({
       measure: 'PS',
       type: 'NB',
+      typeLabel: 'Number',
       multiplier: 3,
     });
   });
@@ -172,6 +175,10 @@ describe('catalog snapshot', () => {
       label: 'Kenya',
       kind: 'country',
       frequencies: ['A', 'Q'],
+      lastUpdates: new Map([
+        ['A', '2026-09-16T08:15:42'],
+        ['Q', '2026-09-16T07:49:24'],
+      ]),
       dataStart: 1969,
       dataEnd: 2030,
       datasetCount: 1050 + 486,
@@ -192,6 +199,7 @@ describe('catalog snapshot', () => {
       label: 'Netherlands Antilles',
       kind: 'country',
       frequencies: [],
+      lastUpdates: new Map(),
     });
     expect([...snapshot.refAreas.keys()]).toEqual([...snapshot.refAreas.keys()].sort());
   });

@@ -1,6 +1,6 @@
 /**
  * @fileoverview Client for rplumber.ilo.org, the ILOSTAT data path: the two tables
- * of contents, the code dictionaries, filtered observation downloads
+ * of contents, global and dataset-specific dictionaries, filtered observation downloads
  * (`/data/indicator`, streamed CSV), and per-area headline values (`/data/ref_area`,
  * JSON). Upstream silently ignores unknown query parameters and reads a blank one
  * as "all", so each endpoint sends only its explicit parameter allowlist and never
@@ -49,7 +49,9 @@ const RPLUMBER_PACING: PacingOptions = {
 const ENDPOINT_PARAMS = {
   '/metadata/toc/indicator': ['lang', 'format'],
   '/metadata/toc/ref_area': ['lang', 'format'],
+  '/aggregate/region': ['format'],
   '/metadata/dic': ['var', 'lang', 'format'],
+  '/metadata/dataset': ['id', 'var', 'format'],
   '/data/indicator': [
     'id',
     'ref_area',
@@ -77,6 +79,12 @@ type ParamsFor<E extends Endpoint> = Partial<
 
 const JSON_ACCEPT = 'application/json';
 const CSV_ACCEPT = 'text/csv';
+
+/** Dataset-specific lists used for coverage, breakdowns and default slices. */
+export type DatasetSlot = 'sex' | 'classif1' | 'classif2' | 'ref_area';
+
+const AreaCodeRow = z.object({ code: z.string().regex(/^[A-Z0-9_]+$/) });
+const BreakdownCodeRow = z.object({ code: z.string().refine((value) => value.trim().length > 0) });
 
 const MIB = 1024 * 1024;
 
@@ -285,6 +293,32 @@ export class RplumberClient {
     );
   }
 
+  /** Undated country lists. Keep blank members so the catalog rejects the affected group. */
+  async getRegionMembership(scope: UpstreamScope): Promise<Map<string, Set<string>>> {
+    const csv = await this.http.request(
+      {
+        url: buildUrl('/aggregate/region', { format: '.csv' }),
+        operation: 'rplumber region membership',
+        accept: CSV_ACCEPT,
+        acceptStatuses: [200],
+        bounded: true,
+        maxBytes: METADATA_MAX_BYTES,
+        interpret: ({ body }) => body,
+      },
+      scope,
+    );
+    const regions = new Map<string, Set<string>>();
+    for await (const { region, ref_area } of parseCsvStream(ReadableStream.from([csv]))) {
+      if (!region || ref_area === undefined) {
+        throw serializationError('ILOSTAT returned an invalid region membership table.');
+      }
+      const members = regions.get(region) ?? new Set<string>();
+      members.add(ref_area);
+      regions.set(region, members);
+    }
+    return regions;
+  }
+
   /**
    * `/metadata/dic?var=…` — `{<var>, <var>.label}` rows normalized to entries.
    * Rows missing a code or label are skipped (the status dictionary carries an
@@ -314,6 +348,37 @@ export class RplumberClient {
       scope,
       false,
       METADATA_MAX_BYTES,
+    );
+  }
+
+  /** Codes in dataset order. A 404 means the dataset dictionary is missing. */
+  async getDatasetCodes(
+    datasetId: string,
+    slot: DatasetSlot,
+    scope: UpstreamScope,
+  ): Promise<string[] | undefined> {
+    if (!/^[A-Z0-9_]+$/.test(datasetId)) {
+      throw serializationError(
+        'Invalid dataset ID in the ILOSTAT catalog. No metadata request was made.',
+      );
+    }
+    const operation = `dataset dictionary for ${slot}`;
+    return await this.http.request(
+      {
+        url: buildUrl('/metadata/dataset', { id: datasetId, var: slot, format: '.json' }),
+        operation,
+        accept: JSON_ACCEPT,
+        acceptStatuses: [200, 404],
+        bounded: true,
+        maxBytes: METADATA_MAX_BYTES,
+        interpret: ({ status, body }) => {
+          if (status === 404) return;
+          const schema = slot === 'ref_area' ? AreaCodeRow : BreakdownCodeRow;
+          const rows = parseRows(schema, body, operation);
+          return [...new Set(rows.map((row) => row.code))];
+        },
+      },
+      scope,
     );
   }
 
