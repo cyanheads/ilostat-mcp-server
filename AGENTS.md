@@ -2,11 +2,11 @@
 
 **Server:** ilostat-mcp-server
 **Version:** 0.5.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
-**Dependency hold:** `fast-check` stays on 4.x while the framework declares `^4.9.0` as its peer range.
+**OpenTelemetry:** Keep `@opentelemetry/api` in devDependencies at the framework's dependency range so the SDK and framework load one copy.
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
 
@@ -206,7 +206,7 @@ await createApp({
 
 ### Session posture and shutdown
 
-`sessionMode: 'stateless'` fits here because no tool asks the caller for input mid-handler. `setup()` constructs the services and starts the catalog load without blocking startup; `teardown()` releases the catalog refresh timer, in-flight loads, and both upstream pacers.
+`sessionMode: 'stateless'` fits here because no tool asks the caller for input mid-handler. `setup()` constructs the services and starts the catalog load without blocking startup; `teardown()` releases the catalog refresh timer, in-flight loads, and the shared upstream pacer.
 
 `sessionMode` declares the HTTP session posture in `src/` instead of leaving it to a deployment's `MCP_SESSION_MODE`, which still wins whenever it carries a meaningful value (an empty string and an unsubstituted `${…}` placeholder read as unset and fall through to the option). Add `require: 'stateful'` when a tool asks the caller for input mid-handler via `ctx.requestInput`: startup then fails with a `ConfigurationError` rather than serving a mode in which a 2025-era client can never answer the prompt. Stdio is never refused.
 
@@ -234,7 +234,7 @@ Handlers throw — the framework catches, classifies, and formats.
 
 **Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches the same failures the same way, as `data.retryable`, unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
-Existing handler and service tests assert recovery hints directly, before the framework formats an error, so those throws retain `ctx.recoveryFor`. New wire-level assertions use `runToolContract`, which applies the declared recovery automatically.
+Handler and service tests that assert recovery directly rely on `ctx.recoveryFor`. For `invalid_sql`, let the framework apply the contract at the wire boundary so the binder can give specific cast advice. Assert that recovery through `runToolContract`.
 
 ```ts
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -293,10 +293,9 @@ src/
     ilostat-services.ts                 # init/accessor/dispose for every service below
     attribution.ts                      # the CC BY 4.0 attribution string
     upstream/                           # paced, retried GET per host; 429/challenge → upstream_busy
-    rplumber/                           # rplumber.ilo.org client: tables of contents, dictionaries, data
-    sdmx/                               # sdmx.ilo.org client: dataflow structure
+    rplumber/                           # rplumber.ilo.org client: catalog, bloc lists, dataset metadata and observations
     catalog/                            # in-memory catalog snapshot, search, reference listings, paging
-    structure/                          # per-indicator SDMX structure, cached
+    structure/                          # per-dataset metadata cache and default totals
     observations/                       # request validation, streaming, rows, comparison, response cache
     profile/                            # headline country profile
     basis/                              # reported / modelled_estimate / projection rules
@@ -393,7 +392,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |

@@ -1,6 +1,6 @@
 # ilostat-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 17:04:43
+Generated on: 2026-12-28 16:45:35
 
 ```text
 ilostat-mcp-server/
@@ -136,7 +136,6 @@ ilostat-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -169,10 +168,12 @@ ilostat-mcp-server/
 │   │   │   ├── canvas-bridge.ts
 │   │   │   └── scan-sql.ts
 │   │   ├── catalog/
+│   │   │   ├── blocs.ts
 │   │   │   ├── catalog-service.ts
 │   │   │   ├── codes.ts
 │   │   │   ├── paging.ts
 │   │   │   ├── reference.ts
+│   │   │   ├── search-fallback.ts
 │   │   │   ├── search.ts
 │   │   │   ├── snapshot.ts
 │   │   │   ├── text.ts
@@ -191,10 +192,8 @@ ilostat-mcp-server/
 │   │   ├── rplumber/
 │   │   │   ├── rplumber-client.ts
 │   │   │   └── types.ts
-│   │   ├── sdmx/
-│   │   │   └── sdmx-client.ts
 │   │   ├── structure/
-│   │   │   ├── sdmx-structure.ts
+│   │   │   ├── dataset-totals.ts
 │   │   │   └── structure-service.ts
 │   │   ├── upstream/
 │   │   │   └── upstream-http.ts
@@ -206,36 +205,32 @@ ilostat-mcp-server/
 │   ├── config/
 │   │   └── server-config.test.ts
 │   ├── fixtures/
-│   │   ├── rplumber/
-│   │   │   ├── catalog-full.json.gz
-│   │   │   ├── dictionaries.json
-│   │   │   ├── header-only.csv
-│   │   │   ├── multi-dataset-union.csv
-│   │   │   ├── observation-catalog-extras.json
-│   │   │   ├── ref-area-chn-modelled.json
-│   │   │   ├── ref-area-chn-reported-c1.json
-│   │   │   ├── ref-area-chn-reported-latest.json
-│   │   │   ├── ref-area-chn-reported.json
-│   │   │   ├── ref-area-ken-modelled-2025.json
-│   │   │   ├── ref-area-ken-modelled.json
-│   │   │   ├── ref-area-ken-reported.json
-│   │   │   ├── ref-area-x01-modelled.json
-│   │   │   ├── retired-dataset.json
-│   │   │   ├── search-corpus-golden.json
-│   │   │   ├── toc-indicator.json
-│   │   │   ├── toc-ref-area.json
-│   │   │   ├── une-2eap-uga-x01.csv
-│   │   │   ├── une-deap-best-source-all.csv
-│   │   │   ├── une-deap-chn-latest-two-slices.csv
-│   │   │   ├── une-deap-chn.csv
-│   │   │   ├── une-deap-sex-age-rt-a.csv
-│   │   │   ├── une-deap-youth-breaks.csv
-│   │   │   └── youth-series-dictionaries.json
-│   │   └── sdmx/
-│   │       ├── structure-EMP_TEMP_SEX_INS_DSB_NB.json
-│   │       ├── structure-LAP_2LID_QTL_RT.json
-│   │       ├── structure-SDG_0552_NOC_RT.json
-│   │       └── structure-UNE_DEAP_SEX_AGE_RT.json
+│   │   └── rplumber/
+│   │       ├── catalog-full.json.gz
+│   │       ├── dataset-codes.json
+│   │       ├── dictionaries.json
+│   │       ├── header-only.csv
+│   │       ├── multi-dataset-union.csv
+│   │       ├── observation-catalog-extras.json
+│   │       ├── ref-area-chn-modelled.json
+│   │       ├── ref-area-chn-reported-c1.json
+│   │       ├── ref-area-chn-reported-latest.json
+│   │       ├── ref-area-chn-reported.json
+│   │       ├── ref-area-ken-modelled-2025.json
+│   │       ├── ref-area-ken-modelled.json
+│   │       ├── ref-area-ken-reported.json
+│   │       ├── ref-area-x01-modelled.json
+│   │       ├── retired-dataset.json
+│   │       ├── search-corpus-golden.json
+│   │       ├── toc-indicator.json
+│   │       ├── toc-ref-area.json
+│   │       ├── une-2eap-uga-x01.csv
+│   │       ├── une-deap-best-source-all.csv
+│   │       ├── une-deap-chn-latest-two-slices.csv
+│   │       ├── une-deap-chn.csv
+│   │       ├── une-deap-sex-age-rt-a.csv
+│   │       ├── une-deap-youth-breaks.csv
+│   │       └── youth-series-dictionaries.json
 │   ├── fuzz/
 │   │   └── tools.fuzz.test.ts
 │   ├── helpers/
@@ -267,18 +262,18 @@ ilostat-mcp-server/
 │   │   │   ├── observation-rows.test.ts
 │   │   │   └── response-cache.test.ts
 │   │   ├── rplumber/
+│   │   │   ├── dataset-codes.test.ts
 │   │   │   ├── rplumber-client.test.ts
 │   │   │   └── rplumber-data.test.ts
-│   │   ├── sdmx/
-│   │   │   └── sdmx-client.test.ts
 │   │   ├── structure/
-│   │   │   ├── sdmx-structure.test.ts
+│   │   │   ├── dataset-totals.test.ts
 │   │   │   └── structure-service.test.ts
 │   │   ├── upstream/
 │   │   │   └── upstream-http.test.ts
 │   │   ├── ilostat-services.test.ts
 │   │   └── wait.test.ts
 │   ├── tools/
+│   │   ├── bloc-membership.test.ts
 │   │   ├── compare-geographies.tool.test.ts
 │   │   ├── dataframe-describe.tool.test.ts
 │   │   ├── dataframe-drop.tool.test.ts
