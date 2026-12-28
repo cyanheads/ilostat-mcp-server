@@ -141,7 +141,7 @@ export const getCountryProfileTool = tool('ilostat_get_country_profile', {
     modelled_cutoff_year: z
       .number()
       .describe(
-        'Latest year the modelled values could come from; later modelled years are projections.',
+        'Latest modelled cutoff across these indicators. Older editions may stop earlier. Each indicator excludes projections beyond its own cutoff.',
       ),
     catalog_as_of: z.string().describe('ISO timestamp the catalog was last confirmed current.'),
     attribution: z.string().describe('Citation to keep with any use of the data.'),
@@ -279,7 +279,7 @@ export const getCountryProfileTool = tool('ilostat_get_country_profile', {
     const lines = [
       `## ${inlineText(area.label)} (${area.code})`,
       `Kind: ${area.kind} · Sex: ${result.sex}${groups.length > 0 ? ` · ${groups.join(' · ')}` : ''}`,
-      `Modelled values through ${result.modelled_cutoff_year} (later years are projections and are excluded).`,
+      `Modelled values through ${result.modelled_cutoff_year} (older editions may stop earlier). Projections are excluded.`,
       '',
       '| indicator | reported | modelled | unit |',
       '| --- | --- | --- | --- |',

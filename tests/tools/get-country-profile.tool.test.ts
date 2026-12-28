@@ -4,7 +4,7 @@
  * upstream emulator): the three parallel calls for a country and the single
  * modelled call for an aggregate, the exact URLs (bare indicator codes, the
  * frequency riding on `id`, the reported full history split by `classif1`, the years
- * from five before the cutoff through it on the modelled call, never `latestyear`), each slice at its
+ * from five years before the earliest cutoff through the latest on the modelled call, never `latestyear`), each slice at its
  * own latest year (CHN youth unemployment, CHN's female values, working poverty by
  * sex a year behind its total) whatever the row order, a modelled slice older than
  * the window, the local sex slice served from one cached
@@ -215,6 +215,50 @@ const KEN_MODELLED_MALE_POVERTY_BEFORE_WINDOW = refAreaRows('kenModelled').map((
 );
 
 describe('country', () => {
+  it.each(ORDERS)('uses each edition’s cutoff within one request (%s)', async (order) => {
+    const fixture = observationCatalogFixture();
+    const employment = fixture.indicatorToc.find((row) => row.id === 'EMP_2EMP_SEX_AGE_NB_A');
+    if (!employment) throw new Error('Missing employment fixture');
+    employment['indicator.label'] =
+      'Employment by sex and age -- ILO modelled estimates, Nov. 2026 (thousands)';
+    const rows = [...refAreaRows('kenModelled'), ...refAreaRows('kenModelled2025')];
+    const wired = wire({
+      fixture,
+      routes: [
+        refAreaRoute({
+          reported: refAreaRows('kenReported'),
+          modelled: order === 'recorded' ? rows : rows.toReversed(),
+        }),
+      ],
+    });
+    const result = await runToolContract(getCountryProfileTool, { ref_area: 'KEN' });
+    expect(refAreaCalls(wired).filter((call) => call.timeto)).toEqual([
+      expect.objectContaining({ timefrom: '2019', timeto: '2025' }),
+    ]);
+    expect(result.structuredContent).toMatchObject({
+      modelled_cutoff_year: 2025,
+      indicators: expect.arrayContaining([
+        expect.objectContaining({
+          key: 'employment',
+          modelled: expect.objectContaining({
+            period: '2025',
+            value: 23365.248,
+            edition: 'Nov. 2026',
+          }),
+        }),
+        expect.objectContaining({
+          key: 'labour_income_share',
+          modelled: expect.objectContaining({ period: '2024', value: 33.319 }),
+        }),
+      ]),
+    });
+    const text = contentText(result);
+    expect(text).toContain('23365.248 (2025, modelled_estimate');
+    expect(text).toContain('33.319 (2024, modelled_estimate');
+    expect(text).toContain('Modelled values through 2025');
+    expect(text).toContain('older editions');
+  });
+
   it('pairs the latest reported and modelled value per headline, never filling one from the other', async () => {
     const wired = wire();
     const { result, enrichment } = await profile({ ref_area: 'KEN' });
@@ -939,7 +983,7 @@ describe('format()', () => {
     for (const line of [
       '## Kenya (KEN)',
       'Kind: country · Sex: SEX_T · Income group: Lower-middle income (X03) · Region: Africa (X06) · Subregion: Sub-Saharan Africa (X13)',
-      'Modelled values through 2024 (later years are projections and are excluded).',
+      'Modelled values through 2024 (older editions may stop earlier). Projections are excluded.',
       '| indicator | reported | modelled | unit |',
       '| Unemployment rate, 15+ (unemployment_rate) | 5.585 (2021) | 5.487 (2024, modelled_estimate) | % |',
       '| Informal employment rate (informal_employment_rate) | 86.489 (2019) | — | % |',

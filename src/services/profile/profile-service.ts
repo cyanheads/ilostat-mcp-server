@@ -3,7 +3,7 @@
  * `/data/ref_area` calls in parallel — for a country, the reported full history
  * of the age-broken indicators (`classif1` limited to the headline codes) and of
  * the sex-only ones, and for every area the modelled values from five years
- * before the modelled cutoff through it — each slice's latest value picked
+ * before the earliest cutoff through the latest — each slice's latest value picked
  * locally, so one cached response set per area serves every sex. The reported and
  * modelled slots stay separate: a missing reported value is never filled from
  * the model. `/data/ref_area` takes indicator codes without the frequency
@@ -106,7 +106,7 @@ const HEADLINES: readonly Headline[] = [
 ];
 
 /**
- * Years before the modelled cutoff the modelled call reaches back (`timefrom`).
+ * Years before the earliest modelled cutoff the call reaches back (`timefrom`).
  * Each slice takes its own latest non-projected year from that window, since
  * `latestyear` would give every slice of an indicator its newest year and drop a
  * slice that ends earlier (working poverty by sex ends a year before its total).
@@ -158,7 +158,7 @@ export interface ProfileIndicator {
 export interface Profile {
   area: RefArea;
   indicators: ProfileIndicator[];
-  /** Latest year the modelled call admitted: the smallest cutoff across the modelled headline datasets. */
+  /** The latest cutoff across active headlines. Older editions stop earlier. */
   modelledCutoffYear: number;
   /** Keys with no reported value — including those with no reported dataset. */
   reportedMissing: string[];
@@ -200,9 +200,9 @@ export class ProfileService {
         },
       );
     }
-    const modelledCutoffYear = Math.min(
-      ...headlines.map((headline) => headline.modelledCutoff.projectionAfterYear),
-    );
+    // Fetch the union of edition windows. pick() excludes projections per indicator.
+    const cutoffs = headlines.map((headline) => headline.modelledCutoff.projectionAfterYear);
+    const modelledCutoffYear = Math.max(...cutoffs);
     const indicatorsOf = (datasets: (Dataset | undefined)[]) => [
       ...new Set(datasets.flatMap((dataset) => (dataset ? [dataset.indicator] : []))),
     ];
@@ -229,7 +229,7 @@ export class ProfileService {
         {
           area: area.code,
           indicators: indicatorsOf(headlines.map((h) => h.modelledDataset)),
-          timeFrom: modelledCutoffYear - MODELLED_WINDOW_YEARS,
+          timeFrom: Math.min(...cutoffs) - MODELLED_WINDOW_YEARS,
           timeTo: modelledCutoffYear,
         },
         ctx,
