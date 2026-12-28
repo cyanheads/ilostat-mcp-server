@@ -8,6 +8,8 @@
  * @module tests/services/csv/parse-csv.test
  */
 
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { describe, expect, it } from 'vitest';
 import { parseCsvStream } from '@/services/csv/parse-csv.js';
@@ -131,11 +133,18 @@ describe('field and record length caps', () => {
   });
 
   it('holds each long field as one string, not one heap node per character', async () => {
+    // Bun updates heapUsed at collection. Sample both heaps with the input chunks still live.
+    const bun = (globalThis as { Bun?: { gc(force: boolean): void } }).Bun;
+    if (!bun) setFlagsFromString('--expose-gc');
+    const collect: () => void = bun ? () => bun.gc(true) : runInNewContext('gc');
     const field = 'd'.repeat(60_000);
     const chunks = chunked(flat(`ref_area,note\n${`KEN,${field}\n`.repeat(100)}`));
+    collect();
     const before = process.memoryUsage().heapUsed;
     const rows = await streamed(chunks);
+    collect();
     const grown = process.memoryUsage().heapUsed - before;
+    expect(chunks.at(-1)).toMatch(/d\n$/);
     expect(rows).toHaveLength(100);
     expect(rows.every((row) => row.note === field)).toBe(true);
     expect(grown).toBeLessThan(3 * 100 * field.length);
