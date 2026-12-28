@@ -143,6 +143,17 @@ describe('ranking', () => {
 });
 
 describe('term normalization', () => {
+  it('keeps a successful area-like phrase intact even on a filtered miss', async () => {
+    const fixture = loadCatalogFixture();
+    fixture.dictionaries.ref_area?.push({ ref_area: 'ZZZ', 'ref_area.label': 'Unemployment Rate' });
+    wireServices({ fixture });
+    const { result, enrichment } = await search({ query: 'unemployment rate', database: 'ILOSDG' });
+    expect(result.total).toBe(0);
+    expect(enrichment.notice).toBe(
+      '3 indicators match without the database filter — drop it or pick another value.',
+    );
+  });
+
   it('matches labor to labour', async () => {
     wireServices();
     expect(indicators((await search({ query: 'LABOR', limit: 50 })).result)).toEqual(
@@ -163,6 +174,121 @@ describe('term normalization', () => {
     const { result } = await search({ query: 'unemployment astronauts' });
     expect(result.total).toBe(0);
   });
+});
+
+describe('reference-area and category searches', () => {
+  function setup() {
+    const fixture = loadCatalogFixture();
+    fixture.dictionaries.ref_area?.push(
+      { ref_area: 'ZAF', 'ref_area.label': 'South Africa' },
+      { ref_area: 'VIR', 'ref_area.label': 'United States Virgin Islands' },
+      { ref_area: 'X92', 'ref_area.label': 'European Union 27' },
+      { ref_area: 'X04', 'ref_area.label': 'World: Upper-middle income' },
+    );
+    fixture.dictionaries.classif1?.push(
+      { classif1: 'EDU_TEST_1', 'classif1.label': 'Education: Upper secondary' },
+      { classif1: 'EDU_TEST_2', 'classif1.label': 'Education: Tertiary' },
+      { classif1: 'IND_TEST_1', 'classif1.label': 'Industry: Agriculture, Professionals' },
+      { classif1: 'INS_TEST_2', 'classif1.label': 'Sector: Agriculture' },
+    );
+    tocRow(fixture, 'LAP_2LID_QTL_RT_A')['indicator.label'] = 'United secondary';
+    tocRow(fixture, 'LAP_2GDP_NOC_RT_A')['indicator.label'] = 'States';
+    wireServices({ fixture });
+  }
+
+  it('keeps ranking, repeated terms and unique whole phrases distinct from ambiguous ones', async () => {
+    setup();
+    const baseline = await search({ query: 'unemployment rate' });
+    const { result, enrichment } = await search({
+      query: 'unemployment rate in Kenya Kenya in South Africa',
+    });
+    expect(result).toEqual(baseline.result);
+    expect(enrichment.notice).toMatch(/KEN.*ZAF/);
+    expect(String(enrichment.notice).match(/KEN/g)).toHaveLength(1);
+    const ambiguous = await search({ query: 'unemployment rate in United States' });
+    expect(ambiguous.result).toEqual(baseline.result);
+    expect(ambiguous.enrichment.notice).toContain('filter: "united states"');
+    expect((await search({ query: 'Kenya' })).result).toEqual((await search({})).result);
+  });
+
+  it('combines category, geography, sex and date with a filter on both surfaces', async () => {
+    setup();
+    for (const category of ['tertiary', 'upper secondary']) {
+      const response = await runToolContract(searchIndicatorsTool, {
+        query: `female ${category} unemployment in Kenya`,
+        updated_since: '2026-09-24',
+        frequency: 'A',
+        subject: 'LUU',
+      });
+      expect(response.structuredContent).toMatchObject({
+        hits: [{ indicator: 'UNE_DEAP_SEX_EDU_RT', match_scope: 'label' }],
+        total: 1,
+      });
+      for (const part of ['KEN', 'EDU', 'ilostat_describe_indicator', 'SEX_F']) {
+        expect(response.structuredContent).toMatchObject({ notice: expect.stringContaining(part) });
+        expect(contentText(response)).toContain(part);
+      }
+    }
+  });
+
+  it('keeps category requirements across pages and ranks category-only results by reach', async () => {
+    setup();
+    const first = await search({ query: 'agriculture agriculture', limit: 1 });
+    expect(indicators(first.result)).toEqual(['EMP_TEMP_SEX_IND_NB']);
+    expect(scopes(first.result)).toEqual([undefined]);
+    expect(first.result.total).toBe(2);
+    expect(first.enrichment.notice).toMatch(/IND.*INS.*Showing 1 of 2/);
+    const next = await search({ query: 'agriculture', cursor: first.result.next_cursor });
+    expect(indicators(next.result)).toEqual(['EMP_TEMP_SEX_INS_DSB_NB']);
+    expect(next.enrichment.notice).toMatch(/IND.*INS/);
+    const both = await search({ query: 'agriculture professional' });
+    expect(indicators(both.result)).toEqual(['EMP_TEMP_SEX_IND_NB']);
+    expect((await search({ query: 'agriculture tertiary' })).result.total).toBe(0);
+    const unknown = await search({ query: 'agricult 27 Kenya' });
+    expect(unknown.result.total).toBe(0);
+    expect(unknown.enrichment.notice).toMatch(/agricult.*27/);
+  });
+});
+
+describe('updated_since', () => {
+  it('keeps only surviving frequencies before counting and ranking, including the cutoff', async () => {
+    wireServices();
+    const result = await runToolContract(searchIndicatorsTool, {
+      query: 'unemployment rate',
+      updated_since: '2026-09-24',
+    });
+    expect(result.structuredContent).toMatchObject({
+      total: 2,
+      hits: [
+        { datasets: [{ frequency: 'A' }, { frequency: 'Q' }] },
+        { datasets: [{ frequency: 'A' }] },
+      ],
+      facets: {
+        frequencies: [
+          { code: 'A', count: 2 },
+          { code: 'Q', count: 1 },
+        ],
+      },
+    });
+    expect(contentText(result)).toContain('UNE_DEAP_SEX_AGE_RT_Q');
+    expect(contentText(result)).not.toContain('UNE_DEAP_SEX_AGE_RT_M');
+    const future = await search({ updated_since: '2099-01-01', aggregates_only: true });
+    expect(future.enrichment.notice).toContain(
+      '6 indicators match without the updated_since filter',
+    );
+    expect((await search({ updated_since: '  ' })).result.total).toBe(10);
+  });
+
+  it.each(['2026-02-29', '2026-04-31', '2026-1-1', '2026-01-01T00:00:00Z'])(
+    'rejects %s before loading the catalog',
+    async (updated_since) => {
+      const response = await runToolContract(searchIndicatorsTool, { updated_since });
+      expect(response.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_arguments', issues: [{ path: ['updated_since'] }] } },
+      });
+      expect(contentText(response)).toContain('updated_since');
+    },
+  );
 });
 
 describe('derived word forms', () => {
@@ -220,7 +346,7 @@ describe('derived word forms', () => {
     const { result, enrichment } = await search({ query: 'managerially astronaut' });
     expect(result.total).toBe(0);
     expect(enrichment.notice).toBe(
-      `${MANAGERIALLY} No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject.`,
+      `${MANAGERIALLY} No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject. Unmatched terms: astronaut.`,
     );
   });
 
@@ -242,7 +368,7 @@ describe('sex words', () => {
   const MEN =
     'men matched indicators broken down by sex; pass sex: ["SEX_M"] to ilostat_query_indicator for male values.';
   const ZERO_HIT =
-    'No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject.';
+    'No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject. Unmatched terms: astronaut.';
 
   it('match the sex breakdown and name the sex filter on both surfaces', async () => {
     wireServices();
@@ -640,7 +766,7 @@ describe('zero hits', () => {
       shown: 0,
       cap: 10,
       notice:
-        'No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject.',
+        'No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject. Unmatched terms: astronaut.',
     });
   });
 
@@ -763,7 +889,7 @@ describe('paging', () => {
     });
     expect(result.total).toBe(0);
     expect(enrichment.notice).toBe(
-      'No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject.',
+      'No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject. Unmatched terms: astronaut.',
     );
   });
 
@@ -850,7 +976,7 @@ describe('limit past the page cap', () => {
       shown: 0,
       cap: 50,
       notice:
-        'limit 1000 was applied as 50, the per-call page cap. No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject.',
+        'limit 1000 was applied as 50, the per-call page cap. No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject. Unmatched terms: astronaut.',
     });
   });
 
@@ -992,7 +1118,7 @@ describe('errors', () => {
     expect(error.message).toBe(
       'Not an ILOSTAT code: database NO PE, subject XYZ, breakdown FOO, measure EAP_2WAP_RT.',
     );
-    expect(http.calls).toHaveLength(15);
+    expect(http.calls).toHaveLength(16);
   });
 
   it('unknown_filter_code for a measure alone, on both surfaces, naming describe as the source', async () => {

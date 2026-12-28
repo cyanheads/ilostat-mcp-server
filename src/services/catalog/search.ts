@@ -2,7 +2,8 @@
  * @fileoverview Indicator search over the catalog snapshot. Every term must match a
  * word or word prefix; a term that matches no word or word prefix anywhere in the
  * catalog is matched by its light suffix stem instead, decided against the whole
- * catalog so a filter never changes how a term matches, and named in the notice.
+ * catalog so a filter never changes how a term matches. On a catalog-wide miss,
+ * area names become guidance and category words constrain classification types.
  * The sex words (`female`, `women`, `male`, `men`) are indexed beside the breakdown
  * name of every indicator broken down by sex, and the age-group words (`youth`,
  * `young`, `adult`) beside that of every indicator broken down by age. A term naming
@@ -19,9 +20,11 @@
  * @module services/catalog/search
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { AGE_SEARCH_WORDS, SEX_SEARCH_WORDS } from './codes.js';
 import { pageOf } from './paging.js';
-import { stemOf, termMatches, wordsOf } from './text.js';
+import { resolveSearchFallback } from './search-fallback.js';
+import { inlineText, normalizeText, stemOf, termMatches } from './text.js';
 import type { CatalogSnapshot, CodeLabel, Dataset, Indicator } from './types.js';
 
 /** Validated search inputs; codes already uppercased and checked against the catalog, the cursor already decoded. */
@@ -37,15 +40,16 @@ export interface SearchParams {
   offset: number;
   query?: string;
   subject?: string;
+  updatedSince?: string;
 }
 
 export type MatchScope = 'label' | 'metadata' | 'definition';
 
 export interface SearchHit {
-  /** The indicator's datasets that survive the frequency and aggregates filters. */
+  /** The indicator's datasets that survive every filter. */
   datasets: Dataset[];
   indicator: Indicator;
-  /** Absent when browsing without a query. */
+  /** Absent when browsing or matching only by classification type. */
   scope?: MatchScope;
 }
 
@@ -77,11 +81,13 @@ type TermMatcher = (words: readonly string[]) => boolean;
 
 /**
  * The query's matchers: `ranked` set an indicator's tier, `required` must only
- * match somewhere in it. Empty `ranked` means no query term, so search browses.
+ * match somewhere in it. Categories require one matching type per word.
  */
 interface QueryMatchers {
+  categories: Map<string, Set<string>>;
   ranked: TermMatcher[];
   required: TermMatcher[];
+  unknown: Set<string>;
 }
 
 /** A term matched by stem, with the catalog words that share its stem. */
@@ -111,24 +117,30 @@ function ageBandOf(term: string): '15-24' | '25+' | undefined {
 function termMatchers(
   snapshot: CatalogSnapshot,
   terms: string[],
+  categories = new Map<string, Set<string>>(),
 ): { matchers: QueryMatchers; stemmed: StemmedTerm[] } {
   const ranked: TermMatcher[] = [];
   const groupWords: TermMatcher[] = [];
   const stemmed: StemmedTerm[] = [];
+  const unknown = new Set<string>();
   for (const term of terms) {
     const group = sexCodeOf(term) || ageBandOf(term) ? groupWords : ranked;
     if (termMatches(term, snapshot.searchVocabulary)) {
       group.push((words) => termMatches(term, words));
       continue;
     }
-    const forms = snapshot.searchStems.get(stemOf(term)) ?? [];
+    const forms = snapshot.searchStems.get(stemOf(term));
+    if (!forms) {
+      unknown.add(term);
+      continue;
+    }
     const formSet = new Set(forms);
     group.push((words) => words.some((word) => formSet.has(word)));
-    if (forms.length > 0) stemmed.push({ term, words: forms });
+    stemmed.push({ term, words: forms });
   }
   const matchers =
     ranked.length > 0 ? { ranked, required: groupWords } : { ranked: groupWords, required: [] };
-  return { matchers, stemmed };
+  return { matchers: { ...matchers, categories, unknown }, stemmed };
 }
 
 const matchesAll = (matchers: TermMatcher[], words: readonly string[]) =>
@@ -147,21 +159,30 @@ function matchScope(
   return;
 }
 
+const updateTimestamp = z.iso.datetime({ local: true, precision: 0 });
+
 function matching(
   snapshot: CatalogSnapshot,
   matchers: QueryMatchers,
   filters: Filters,
 ): SearchHit[] {
   const hits: SearchHit[] = [];
+  if (matchers.unknown.size) return hits;
+  const categories = [...matchers.categories.values()];
   for (const indicator of snapshot.indicators) {
     if (filters.database && indicator.database.code !== filters.database) continue;
     if (filters.subject && indicator.subject.code !== filters.subject) continue;
     if (filters.breakdown && !indicator.classificationTypes.includes(filters.breakdown)) continue;
     if (filters.measure && indicator.measure.code !== filters.measure) continue;
+    if (categories.some((types) => !indicator.classificationTypes.some((type) => types.has(type))))
+      continue;
     const datasets = indicator.datasets.filter(
       (dataset) =>
         (!filters.frequency || dataset.frequency === filters.frequency) &&
-        (!filters.aggregatesOnly || dataset.hasAggregates),
+        (!filters.aggregatesOnly || dataset.hasAggregates) &&
+        (!filters.updatedSince ||
+          (dataset.lastUpdate >= filters.updatedSince &&
+            updateTimestamp.safeParse(dataset.lastUpdate).success)),
     );
     if (datasets.length === 0) continue;
     if (matchers.ranked.length === 0) {
@@ -171,7 +192,7 @@ function matching(
     const scope = matchScope(indicator, matchers);
     if (scope) hits.push({ indicator, datasets, scope });
   }
-  if (matchers.ranked.length > 0) {
+  if (matchers.ranked.length > 0 || categories.length > 0) {
     const reach = (hit: SearchHit) => Math.max(...hit.datasets.map((dataset) => dataset.nRefArea));
     hits.sort(
       (a, b) =>
@@ -212,7 +233,14 @@ function facetsOf(hits: SearchHit[]): SearchFacets {
 const indicatorCount = (n: number) =>
   `${n} indicator${n === 1 ? '' : 's'} match${n === 1 ? 'es' : ''}`;
 
-const RELAXABLE = ['frequency', 'database', 'subject', 'breakdown', 'measure'] as const;
+const RELAXABLE = [
+  'frequency',
+  'database',
+  'subject',
+  'breakdown',
+  'measure',
+  'updatedSince',
+] as const;
 
 function without(filters: Filters, key: (typeof RELAXABLE)[number]): Filters {
   const { [key]: _omitted, ...rest } = filters;
@@ -231,7 +259,7 @@ function zeroHitNotice(
     const count = matching(snapshot, matchers, without(filters, key)).length;
     if (count > 0) {
       fragments.push(
-        `${indicatorCount(count)} without the ${key} filter — drop it or pick another value.`,
+        `${indicatorCount(count)} without the ${key === 'updatedSince' ? 'updated_since' : key} filter — drop it or pick another value.`,
       );
     }
   }
@@ -244,12 +272,15 @@ function zeroHitNotice(
     );
   }
   if (
-    matchers.ranked.length > 0 &&
+    (matchers.ranked.length > 0 || matchers.categories.size || matchers.unknown.size) &&
     matching(snapshot, matchers, { aggregatesOnly: false }).length === 0
   ) {
     fragments.push(
       'No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject.',
     );
+    if (matchers.unknown.size) {
+      fragments.push(`Unmatched terms: ${[...matchers.unknown].join(', ')}.`);
+    }
   }
   if (fragments.length === 0) {
     fragments.push(
@@ -262,12 +293,26 @@ function zeroHitNotice(
 /** Searches the snapshot and returns the page starting at `offset`. */
 export function searchIndicators(snapshot: CatalogSnapshot, params: SearchParams): SearchResult {
   const { query, offset, limit, ...filters } = params;
-  const terms = query ? wordsOf(query) : [];
-  const { matchers, stemmed } = termMatchers(snapshot, terms);
-  const hits = matching(snapshot, matchers, filters);
-  const page = pageOf(hits, offset, limit);
+  const tokens = query ? normalizeText(query).split(' ').filter(Boolean) : [];
+  let terms = [...new Set(tokens)];
+  let { matchers, stemmed } = termMatchers(snapshot, terms);
+  let hits = matching(snapshot, matchers, filters);
   const notices: string[] = [];
-  if (query && terms.length === 0) {
+  if (!hits.length && tokens.length) {
+    const fallback = resolveSearchFallback(snapshot.searchFallback, tokens, matchers.unknown);
+    if (
+      (fallback.notices.size || fallback.categories.size) &&
+      (matchers.unknown.size ||
+        !snapshot.indicators.some((indicator) => matchScope(indicator, matchers)))
+    ) {
+      terms = fallback.terms;
+      ({ matchers, stemmed } = termMatchers(snapshot, terms, fallback.categories));
+      hits = matching(snapshot, matchers, filters);
+      notices.push(...fallback.notices);
+    }
+  }
+  const page = pageOf(hits, offset, limit);
+  if (query && tokens.length === 0) {
     notices.push(
       'query held no searchable word (letters or digits), so indicators were browsed by filters alone.',
     );
@@ -275,6 +320,11 @@ export function searchIndicators(snapshot: CatalogSnapshot, params: SearchParams
   for (const { term, words } of stemmed) {
     notices.push(
       `${term} matched no catalog word or word prefix, so it was matched by stem: ${words.join(', ')}. Check the hits are about ${term}; if those words mean something else, search a synonym instead.`,
+    );
+  }
+  for (const [phrase, types] of matchers.categories) {
+    notices.push(
+      `"${phrase}" is a category in ${[...types].sort().map(inlineText).join(', ')}. Check the dataset's codes with ilostat_describe_indicator.`,
     );
   }
   const bySex = hits.some((hit) => hit.indicator.classificationTypes.includes('SEX'));

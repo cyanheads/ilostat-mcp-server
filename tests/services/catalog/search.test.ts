@@ -522,7 +522,7 @@ describe('the sex notice', () => {
     const result = searchAll('female astronauts');
     expect(result.total).toBe(0);
     expect(result.notice).toBe(
-      'No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject.',
+      'No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject. Unmatched terms: astronauts.',
     );
   });
 
@@ -715,7 +715,7 @@ describe('the age notice', () => {
     const result = searchAll('youth astronauts');
     expect(result.total).toBe(0);
     expect(result.notice).toBe(
-      'No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject.',
+      'No indicator matched every term. Use fewer or broader terms (for example "youth unemployment"), or browse subjects with ilostat_list_reference topic subjects and search by subject. Unmatched terms: astronauts.',
     );
   });
 
