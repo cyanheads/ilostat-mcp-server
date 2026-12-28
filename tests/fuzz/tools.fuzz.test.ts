@@ -1,6 +1,6 @@
 /**
  * @fileoverview Property-based fuzzing of all nine tools against the recorded
- * catalog, SDMX, and observation fixtures and a real in-memory DuckDB canvas,
+ * catalog, dataset metadata and observation fixtures and a real in-memory DuckDB canvas,
  * with every other upstream request refused by the strict fetch fake. Generated
  * valid and adversarial inputs must produce a schema-valid result (enrichment
  * contract included) or a classified MCP error — never a crash, a hang, a
@@ -17,8 +17,8 @@ import type { DataCanvas } from '@cyanheads/mcp-ts-core/canvas';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { ADVERSARIAL_STRINGS, fuzzTool } from '@cyanheads/mcp-ts-core/testing/fuzz';
-import fc from 'fast-check';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import * as fc from 'fast-check';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { compareGeographiesTool } from '@/mcp-server/tools/definitions/compare-geographies.tool.js';
 import { dataframeDescribeTool } from '@/mcp-server/tools/definitions/dataframe-describe.tool.js';
 import { dataframeDropTool } from '@/mcp-server/tools/definitions/dataframe-drop.tool.js';
@@ -39,12 +39,13 @@ const NUM_ADVERSARIAL = 30;
 const HANDLER_BUDGET_MS = 5_000;
 let canvas: DataCanvas;
 
-beforeAll(() => {
+// Each generated call gets new state. Release its batch of DuckDB engines before the next test.
+beforeEach(() => {
   canvas = memoryCanvas();
   wireDataframes({ canvas });
 });
 
-afterAll(async () => {
+afterEach(async () => {
   disposeIlostatServices();
   await canvas.shutdown(createMockContext());
 });
@@ -182,7 +183,7 @@ async function contractFuzz(definition: Definition) {
           );
     return [key, arbitrary] as const;
   });
-  const inputs = fc.sample(fc.record(Object.fromEntries(fields), { requiredKeys: [] }), {
+  const inputs = await fc.sample(fc.record(Object.fromEntries(fields), { requiredKeys: [] }), {
     numRuns: CONTRACT_RUNS,
     seed: 20_260_926,
   });
