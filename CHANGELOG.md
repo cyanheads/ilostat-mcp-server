@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-28 · ⚠️ Breaking
+
+Compare countries within ILOSTAT blocs, sort by change and use the selected dataset’s own breakdown codes and coverage.
+
 ## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-21 · ⚠️ Breaking
 
 Oversized page and SQL counts clamp with a notice by default, and first-page previews stop after the first row beyond ILOSTAT_MAX_ROWS.
